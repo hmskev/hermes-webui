@@ -2739,6 +2739,12 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     stopClarifyPolling();
     hideClarifyCard(true, reason||'terminal');
   }
+  function _clearSecretForOwner(){
+    // A terminal turn event means the worker that opened the prompt has
+    // unblocked (answered/skipped/stopped), so take the masked card down.
+    if(typeof _clearSecretPendingForSession==='function') _clearSecretPendingForSession(activeSid);
+    if(typeof hideSecretCard==='function') _hideSecretCardIfOwner(activeSid);
+  }
   function _clearOwnerInflightState(){
     if(_isActiveSession() && S.activeStreamId!==streamId) return;
     delete INFLIGHT[activeSid];
@@ -2905,6 +2911,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     _clearAnchorProseIncrementalNode();
     _clearApprovalForOwner();
     _clearClarifyForOwner('terminal');
+      _clearSecretForOwner();
     if(_isActiveSession()){
       S.activeStreamId=null;
       clearLiveToolCards();if(!assistantText)removeThinking();
@@ -6770,6 +6777,14 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       // Browser notification is owned by showClarifyCard()/_notifyPromptCard().
     });
 
+    source.addEventListener('secret',e=>{
+      let d={};
+      try{ d=JSON.parse(e.data||'{}'); }catch(_){ return; }
+      // The chat stream only ever pushes an OPEN prompt (non-secret metadata).
+      if(typeof showSecretForSession==='function') showSecretForSession(activeSid, d);
+      playAttentionSound(_attentionSoundKey(activeSid,'secret',1));
+    });
+
     source.addEventListener('state_saved',e=>{
       let d={};
       try{ d=JSON.parse(e.data||'{}'); }catch(_){}
@@ -6983,6 +6998,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         }
         _clearApprovalForOwner();
         _clearClarifyForOwner('terminal');
+      _clearSecretForOwner();
         const shouldFollowOnDone=isActiveSession&&((typeof _shouldFollowMessagesOnDomReplace==='function')
           ? _shouldFollowMessagesOnDomReplace()
           : (typeof _isMessagePaneNearBottom==='function'&&_isMessagePaneNearBottom(1200)));
@@ -7444,6 +7460,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       _clearStreamNotificationBackground(activeSid, streamId);
       _clearApprovalForOwner();
       _clearClarifyForOwner('terminal');
+      _clearSecretForOwner();
       let d={};
       try{ d=JSON.parse(e.data||'{}')||{}; }catch(_){ d={}; }
       const _extensionErrorType=(d.type==='cancelled'||d.type==='interrupted')?'turn:cancel':'turn:error';
@@ -7729,6 +7746,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       _clearStreamNotificationBackground(activeSid, streamId);
       _clearApprovalForOwner();
       _clearClarifyForOwner('cancelled');
+      _clearSecretForOwner();
       let _cancelData={};
       try{ _cancelData=JSON.parse(e.data||'{}')||{}; }catch(_){ _cancelData={}; }
       _flushReasoningToAnchor();
@@ -7826,7 +7844,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       })();
     });
 
-    for(const _runJournalEventName of ['token','interim_assistant','reasoning','tool','tool_complete','todo_state','approval','clarify','state_saved','title','title_status','context_status','goal','goal_continue','done','stream_end','pending_steer_leftover','compressing','compressed','metering','apperror','warning','memory_status','error','cancel']){
+    for(const _runJournalEventName of ['token','interim_assistant','reasoning','tool','tool_complete','todo_state','approval','clarify','secret','state_saved','title','title_status','context_status','goal','goal_continue','done','stream_end','pending_steer_leftover','compressing','compressed','metering','apperror','warning','memory_status','error','cancel']){
       source.addEventListener(_runJournalEventName,_rememberRunJournalCursor);
     }
   }
@@ -8088,6 +8106,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       _closeSource(source);
       _clearApprovalForOwner();
       _clearClarifyForOwner('terminal');
+      _clearSecretForOwner();
       const isSessionViewed=_isSessionActivelyViewed(activeSid);
       const completedSid=session.session_id||activeSid;
       if(!isSessionViewed && typeof _markSessionCompletionUnread==='function'){
@@ -8216,6 +8235,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     _closeSource(source);
     _clearApprovalForOwner();
     _clearClarifyForOwner('terminal');
+      _clearSecretForOwner();
     if(S.session&&S.session.session_id===activeSid){
       S.activeStreamId=null;
       // Capture the reader's follow-intent BEFORE mutating S.messages. If the SSE
@@ -8284,6 +8304,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           _clearOwnerInflightState();
           _clearApprovalForOwner();
           _clearClarifyForOwner('terminal');
+      _clearSecretForOwner();
           if(S.session&&S.session.session_id===activeSid){
             // Follow-intent BEFORE removing live placeholders: a reader following
             // the (now-dead) stream should stay pinned to the bottom as the
@@ -9540,6 +9561,7 @@ function _attachServerInitiatedStream(sid, streamId, recovered) {
     if (typeof syncTopbar === 'function') syncTopbar();
     if (typeof startApprovalPolling === 'function') startApprovalPolling(sid);
     if (typeof startClarifyPolling === 'function') startClarifyPolling(sid);
+    if (typeof checkSecretPendingOnce === 'function') checkSecretPendingOnce(sid);
     if (typeof attachLiveStream === 'function') {
       attachLiveStream(
         sid, streamId,
@@ -9878,6 +9900,7 @@ function startSessionStream(sid) {
         if (typeof syncTopbar === 'function') syncTopbar();
         if (typeof startApprovalPolling === 'function') startApprovalPolling(sid);
         if (typeof startClarifyPolling === 'function') startClarifyPolling(sid);
+        if (typeof checkSecretPendingOnce === 'function') checkSecretPendingOnce(sid);
         if (typeof attachLiveStream === 'function') {
           attachLiveStream(
             sid, streamId,
@@ -10571,6 +10594,319 @@ async function respondClarify(response) {
     if (typeof setStatus === "function") setStatus("Clarify: " + errMsg);
     if (typeof showToast === "function") showToast(errMsg, 5000);
   }
+}
+
+// ── Protected credential prompt (masked skill-secret capture) ────────────────
+// A skill whose required_environment_variables are missing opens a masked card
+// here. The typed value is sent only in the POST /api/secret/respond body and is
+// never stored in a message, localStorage, the URL, or any SSE payload.
+let _secretPendingBySession = new Map();
+let _secretActiveSessionId = null;
+let _secretId = null;
+let _secretStreamId = null;
+
+function _secretPromptBelongsToActiveSession(sid) {
+  return !!(sid && (typeof _promptActiveSessionId === 'function' ? _promptActiveSessionId() : (S.session && S.session.session_id)) === sid);
+}
+
+function _rememberSecretPending(meta) {
+  const sid = (meta && (meta._session_id || meta.session_id))
+    || (typeof _promptActiveSessionId === 'function' ? _promptActiveSessionId() : (S.session && S.session.session_id));
+  if (sid) _secretPendingBySession.set(sid, meta);
+  return sid;
+}
+
+function _clearSecretPendingForSession(sid) {
+  if (sid) _secretPendingBySession.delete(sid);
+}
+
+function _safeSecretHelpLink(help) {
+  // Only http(s) URLs become a clickable link; anything else is shown as plain
+  // text so a hostile ``javascript:``/``data:`` frontmatter value cannot run.
+  const raw = String(help || '').trim();
+  if (!raw) return null;
+  if (/^https?:\/\//i.test(raw)) return raw;
+  return null;
+}
+
+function _ensureSecretCardDom() {
+  let card = $("secretCard");
+  if (card) return card;
+  const host = $("msgInner") || $("messages");
+  if (!host) return null;
+  card = document.createElement("div");
+  card.className = "secret-card";
+  card.id = "secretCard";
+  card.setAttribute("role", "dialog");
+  card.setAttribute("aria-modal", "false");
+  card.setAttribute("aria-labelledby", "secretHeading");
+  card.setAttribute("aria-describedby", "secretExplain secretPrompt secretHint");
+  const inner = document.createElement("div");
+  inner.className = "secret-inner";
+
+  const header = document.createElement("div");
+  header.className = "secret-header";
+  const lock = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  lock.setAttribute("width", "14"); lock.setAttribute("height", "14");
+  lock.setAttribute("viewBox", "0 0 24 24"); lock.setAttribute("fill", "none");
+  lock.setAttribute("stroke", "currentColor"); lock.setAttribute("stroke-width", "2");
+  lock.setAttribute("aria-hidden", "true");
+  lock.innerHTML = '<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>';
+  const heading = document.createElement("span");
+  heading.id = "secretHeading";
+  heading.setAttribute("data-i18n", "secret_heading");
+  heading.textContent = "Credential needed";
+  header.appendChild(lock);
+  header.appendChild(heading);
+
+  const explain = document.createElement("div");
+  explain.className = "secret-explain";
+  explain.id = "secretExplain";
+
+  const promptEl = document.createElement("div");
+  promptEl.className = "secret-prompt";
+  promptEl.id = "secretPrompt";
+
+  const helpEl = document.createElement("div");
+  helpEl.className = "secret-help";
+  helpEl.id = "secretHelp";
+  helpEl.style.display = "none";
+
+  const row = document.createElement("div");
+  row.className = "secret-response";
+  const input = document.createElement("input");
+  input.className = "secret-input";
+  input.id = "secretInput";
+  input.type = "password";
+  input.autocomplete = "off";
+  input.setAttribute("autocapitalize", "off");
+  input.setAttribute("autocorrect", "off");
+  input.setAttribute("spellcheck", "false");
+  input.setAttribute("aria-label", "Credential value");
+  const submit = document.createElement("button");
+  submit.className = "secret-submit";
+  submit.id = "secretSubmit";
+  submit.type = "button";
+  submit.setAttribute("data-i18n", "secret_save");
+  submit.textContent = "Save securely";
+  const cancel = document.createElement("button");
+  cancel.className = "secret-cancel";
+  cancel.id = "secretCancel";
+  cancel.type = "button";
+  cancel.setAttribute("data-i18n", "secret_skip");
+  cancel.textContent = "Skip";
+  row.appendChild(input);
+  row.appendChild(submit);
+  row.appendChild(cancel);
+
+  const hint = document.createElement("div");
+  hint.className = "secret-hint";
+  hint.id = "secretHint";
+  hint.setAttribute("data-i18n", "secret_hint");
+  hint.textContent = "Stored only in this profile's credentials. It is never shown to the model or saved in the conversation.";
+
+  inner.appendChild(header);
+  inner.appendChild(explain);
+  inner.appendChild(promptEl);
+  inner.appendChild(helpEl);
+  inner.appendChild(row);
+  inner.appendChild(hint);
+  card.appendChild(inner);
+  host.appendChild(card);
+
+  submit.onclick = () => respondSecret();
+  cancel.onclick = () => cancelSecret();
+  input.onkeydown = (e) => {
+    if (e.key !== 'Enter') return;
+    if (typeof window._isImeEnter === 'function'
+        ? window._isImeEnter(e)
+        : (e.isComposing || e.keyCode === 229)) return;
+    e.preventDefault();
+    respondSecret();
+  };
+  if (typeof applyLocaleToDOM === "function") applyLocaleToDOM();
+  return card;
+}
+
+function showSecretForSession(sid, meta) {
+  const owner = _rememberSecretPending(meta);
+  if (sid && owner && sid !== owner) return;
+  if (!_secretPromptBelongsToActiveSession(owner || sid)) return;
+  showSecretCard(meta);
+}
+
+function showSecretCard(meta) {
+  if (!meta || typeof meta !== 'object') return;
+  const sid = _rememberSecretPending(meta);
+  if (!_secretPromptBelongsToActiveSession(sid)) return;
+  const card = _ensureSecretCardDom();
+  if (!card) return;
+  _secretActiveSessionId = sid;
+  _secretId = meta.secret_id || null;
+  _secretStreamId = meta.stream_id || null;
+
+  const envVar = String(meta.env_var || '');
+  const skill = String(meta.skill_name || '');
+  const profile = String(meta.profile || '') || 'default';
+  const explainEl = $("secretExplain");
+  if (explainEl) {
+    // Built with textContent only — no HTML from skill/profile/env strings.
+    explainEl.textContent = '';
+    const strong = document.createElement("strong");
+    strong.textContent = envVar || 'A credential';
+    explainEl.appendChild(strong);
+    const skillPart = skill ? ` for the “${skill}” skill` : '';
+    explainEl.appendChild(document.createTextNode(
+      `${skillPart} is required for profile “${profile}”.`));
+  }
+  const promptEl = $("secretPrompt");
+  if (promptEl) promptEl.textContent = String(meta.prompt || (envVar ? `Enter value for ${envVar}` : 'Enter the credential value'));
+
+  const helpEl = $("secretHelp");
+  if (helpEl) {
+    helpEl.textContent = '';
+    const purpose = String(meta.required_for || '').trim();
+    if (purpose) {
+      const p = document.createElement("div");
+      p.textContent = purpose;
+      helpEl.appendChild(p);
+    }
+    const link = _safeSecretHelpLink(meta.help);
+    if (link) {
+      const a = document.createElement("a");
+      a.href = link;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      a.textContent = link;
+      helpEl.appendChild(a);
+    } else {
+      const helpText = String(meta.help || '').trim();
+      if (helpText && !purpose) {
+        const t = document.createElement("div");
+        t.textContent = helpText;
+        helpEl.appendChild(t);
+      }
+    }
+    helpEl.style.display = helpEl.childNodes.length ? '' : 'none';
+  }
+
+  const input = $("secretInput");
+  if (input) { input.value = ''; input.disabled = false; }
+  _secretSetControlsDisabled(false);
+  card.classList.add("visible");
+  if (typeof applyLocaleToDOM === "function") applyLocaleToDOM();
+  if (input && document.activeElement !== $('msg')) {
+    try { input.focus({preventScroll: true}); } catch (_) { input.focus(); }
+  }
+  if (typeof syncTopbar === 'function') syncTopbar();
+}
+
+function _secretSetControlsDisabled(disabled, loading=false) {
+  const input = $("secretInput");
+  const submit = $("secretSubmit");
+  const cancel = $("secretCancel");
+  if (input) input.disabled = disabled;
+  if (submit) { submit.disabled = disabled; submit.classList.toggle("loading", !!loading); }
+  if (cancel) cancel.disabled = disabled;
+}
+
+function hideSecretCard() {
+  const card = $("secretCard");
+  _secretActiveSessionId = null;
+  _secretId = null;
+  _secretStreamId = null;
+  if (!card) return;
+  const input = $("secretInput");
+  if (input) { input.value = ''; input.disabled = false; }  // wipe the value from the DOM
+  card.classList.remove("visible");
+  _secretSetControlsDisabled(false, false);
+  if (typeof syncTopbar === 'function') syncTopbar();
+}
+
+function _hideSecretCardIfOwner(sid) {
+  if (!sid || _secretActiveSessionId === sid || !_secretActiveSessionId) hideSecretCard();
+}
+
+async function respondSecret() {
+  const sid = _secretActiveSessionId || (S.session && S.session.session_id);
+  if (!sid) return;
+  const input = $("secretInput");
+  const value = input ? String(input.value || '') : '';
+  if (!value) { if (input) input.focus(); return; }
+  const secretId = _secretId;
+  _secretSetControlsDisabled(true, true);
+  try {
+    const result = await api("/api/secret/respond", {
+      method: "POST",
+      body: JSON.stringify({
+        session_id: sid,
+        secret_id: secretId || "",
+        stream_id: _secretStreamId || "",
+        value: value,
+      }),
+    });
+    if (input) input.value = '';  // wipe immediately, whatever the outcome
+    if (result && result.ok) {
+      _clearSecretPendingForSession(sid);
+      hideSecretCard();
+      if (typeof showToast === "function") {
+        showToast(t('secret_saved') || "Credential saved securely.", 4000);
+      }
+    } else {
+      _secretSetControlsDisabled(false, false);
+      const errMsg = (result && result.error) || "Credential not accepted — the agent may have already proceeded.";
+      if (typeof showToast === "function") showToast(errMsg, 5000);
+    }
+  } catch (e) {
+    if (input) input.value = '';
+    if (e && e.status === 409) {
+      if (typeof _sessionProfileMismatchFromError === 'function' && _sessionProfileMismatchFromError(e)) {
+        _secretSetControlsDisabled(false, false);
+        if (typeof setStatus === "function") setStatus("Credential: session belongs to a different profile");
+        return;
+      }
+      _clearSecretPendingForSession(sid);
+      hideSecretCard();
+      const errMsg = (e.message || "Credential prompt expired or not found.");
+      if (typeof setStatus === "function") setStatus("Credential: " + errMsg);
+      return;
+    }
+    _secretSetControlsDisabled(false, false);
+    const errMsg = (e && e.message) || "Failed to deliver credential.";
+    if (typeof setStatus === "function") setStatus("Credential: " + errMsg);
+    if (typeof showToast === "function") showToast(errMsg, 5000);
+  }
+}
+
+async function cancelSecret() {
+  const sid = _secretActiveSessionId || (S.session && S.session.session_id);
+  const secretId = _secretId;
+  _clearSecretPendingForSession(sid);
+  hideSecretCard();
+  if (!sid || !secretId) return;
+  try {
+    await api("/api/secret/respond", {
+      method: "POST",
+      body: JSON.stringify({
+        session_id: sid,
+        secret_id: secretId,
+        stream_id: _secretStreamId || "",
+        cancel: true,
+      }),
+    });
+  } catch (_) { /* best effort — the turn's timeout also unblocks the worker */ }
+}
+
+async function checkSecretPendingOnce(sid) {
+  // One-shot reconciliation on session mount / switch / reconnect: render a card
+  // for a session already blocked on a credential, or take a stale one down.
+  if (!sid) return;
+  try {
+    const data = await api("/api/secret/pending?session_id=" + encodeURIComponent(sid), {timeoutToast: false});
+    if (!S.session || S.session.session_id !== sid) return;
+    if (data && data.pending) showSecretForSession(sid, data.pending);
+    else { _clearSecretPendingForSession(sid); _hideSecretCardIfOwner(sid); }
+  } catch (_) { /* absent endpoint / stale session — leave any live card standing */ }
 }
 
 var _clarifyEventSource = null;

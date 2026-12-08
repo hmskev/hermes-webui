@@ -15309,6 +15309,60 @@ def _run_agent_streaming(
         except ImportError:
             logger.debug("Clarify module not available, falling back to polling")
 
+        # ── Protected skill-secret capture (masked credential prompt) ──
+        # A skill whose required_environment_variables are missing must be able
+        # to prompt the local viewer for the value without the secret ever
+        # reaching the model, a tool result, the transcript, SSE, the run
+        # journal or logs. The installed Agent routes that capture through the
+        # ``tools.skills_tool._turn_secret_capture`` ContextVar
+        # (``tools/skills_tool_setup.py::_capture_required_environment_variables``):
+        # when no callback is bound and the surface is a gateway surface (WebUI
+        # sets ``HERMES_SESSION_PLATFORM``), it falls back to the
+        # "secret entry is not available" hint instead of prompting. We bind a
+        # per-turn callback here so the WebUI becomes a real capture surface.
+        # The callback submits only non-secret metadata to ``api.secret_prompt``
+        # and persists the delivered value in THIS worker thread, whose process
+        # HERMES_HOME is pinned to the owning profile — so the write lands in the
+        # correct profile .env and never in a shared ``os.environ`` slot.
+        _secret_registered = False
+        _unreg_secret_notify = None
+        _secret_capture_cm = None
+        try:
+            from api.secret_prompt import (
+                make_capture_callback as _make_secret_capture,
+                register_gateway_notify as _reg_secret_notify,
+                unregister_gateway_notify as _unreg_secret_notify,
+            )
+
+            def _secret_notify_cb(secret_data):
+                # secret_data is the non-secret public view only (no raw value).
+                put('secret', secret_data)
+
+            _reg_secret_notify(session_id, _secret_notify_cb)
+            _secret_registered = True
+            _secret_capture_callback = _make_secret_capture(
+                session_id=session_id,
+                stream_id=stream_id,
+                profile_home=(_profile_home or ''),
+                profile=str(getattr(s, 'profile', None) or ''),
+                cancel_fn=cancel_event.is_set,
+                logger=logger,
+            )
+        except ImportError:
+            logger.debug("Secret-prompt module not available; skill secret capture disabled")
+            _secret_capture_callback = None
+
+        if _secret_capture_callback is not None:
+            try:
+                from tools.skills_tool import bind_turn_secret_capture as _bind_turn_secret_capture
+                _secret_capture_cm = _bind_turn_secret_capture(_secret_capture_callback)
+                _secret_capture_cm.__enter__()
+            except Exception:
+                # An Agent build without turn-scoped capture still runs normally;
+                # skill secret prompts simply remain unavailable this turn.
+                _secret_capture_cm = None
+                logger.debug("Turn-scoped secret capture unavailable on this Agent build", exc_info=True)
+
         def _clarify_ask_one(question, choices, sid, cancel_evt):
             """Show one clarify card and wait for it.
 
@@ -18674,6 +18728,20 @@ def _run_agent_streaming(
                     _unreg_clarify_notify(session_id)
                 except Exception:
                     logger.debug("Failed to unregister clarify callback")
+            # Release the turn-scoped secret-capture binding and unblock any
+            # worker still waiting on a masked credential prompt (e.g. the stream
+            # was cancelled mid-prompt). Reset the ContextVar first so no later
+            # work on this thread inherits a dangling callback.
+            if _secret_capture_cm is not None:
+                try:
+                    _secret_capture_cm.__exit__(None, None, None)
+                except Exception:
+                    logger.debug("Failed to release turn-scoped secret capture")
+            if _secret_registered and _unreg_secret_notify is not None:
+                try:
+                    _unreg_secret_notify(session_id)
+                except Exception:
+                    logger.debug("Failed to unregister secret-prompt callback")
             with _ENV_LOCK:
                 for _key, _old_value in old_profile_env.items():
                     if _old_value is None: os.environ.pop(_key, None)
@@ -19991,6 +20059,16 @@ def _cancel_stream_impl(
             _clear_clarify_pending(_clarify_session_id)
     except Exception:
         logger.debug("Failed to clear clarify prompt during cancel")
+
+    # Clear any pending secret prompt so the blocked skill-setup tool unwinds.
+    try:
+        from api.secret_prompt import clear_pending as _clear_secret_pending
+
+        _secret_session_id = getattr(agent, "session_id", None) if agent else active_run_session_id
+        if _secret_session_id:
+            _clear_secret_pending(_secret_session_id)
+    except Exception:
+        logger.debug("Failed to clear secret prompt during cancel")
 
     # Capture the queue while the stream still exists, but do not emit the
     # terminal cancel event until the session cleanup below confirms the turn
