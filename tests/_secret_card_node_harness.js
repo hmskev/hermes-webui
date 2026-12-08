@@ -74,6 +74,8 @@ function buildSandbox() {
   const pendingApiResolvers = [];
   const sandbox = {
     console,
+    setInterval: () => 1,
+    clearInterval: () => {},
     document,
     $,
     _byId: byId,
@@ -244,6 +246,34 @@ async function run() {
     vm.runInContext("_applySecretPendingSnapshot('sid-A', {secret_id:'sec-1', stream_id:'stream-1', env_var:'FOO_KEY', expires_at: 1})", ctx);
     const cardVisible = vm.runInContext("$('secretCard').classList.contains('visible')", ctx);
     check('a prompt past its expires_at is hidden client-side', !cardVisible);
+  }
+
+  // Duplicate metadata must preserve both a typed draft and submit state.
+  {
+    const ctx = buildSandbox();
+    vm.runInContext(block, ctx);
+    vm.runInContext("showSecretCard({secret_id:'same',stream_id:'run',session_id:'sid-A'}); $('secretInput').value='synthetic-draft'; showSecretCard({secret_id:'same',stream_id:'run',session_id:'sid-A'})", ctx);
+    check('duplicate prompt metadata preserves typed input', vm.runInContext("$('secretInput').value==='synthetic-draft'", ctx));
+  }
+  // An older empty poll snapshot must not erase a newly opened prompt.
+  {
+    const ctx = buildSandbox();
+    vm.runInContext(block, ctx);
+    vm.runInContext("checkSecretPendingOnce('sid-A')", ctx);
+    vm.runInContext("showSecretCard({secret_id:'new-after-poll',stream_id:'new-run',session_id:'sid-A'})", ctx);
+    ctx.__test__.pendingApiResolvers[0].resolve({pending:null});
+    await flushMicrotasks();
+    check('stale empty pending response preserves newer prompt', vm.runInContext("$('secretCard').classList.contains('visible')", ctx));
+  }
+
+  {
+    const ctx = buildSandbox();
+    vm.runInContext(block, ctx);
+    vm.runInContext("startSecretPolling('sid-A')", ctx);
+    vm.runInContext("showSecretCard({secret_id:'new-after-tick',stream_id:'new-run',session_id:'sid-A'})", ctx);
+    ctx.__test__.pendingApiResolvers[0].resolve({pending:null});
+    await flushMicrotasks();
+    check('stale background poll preserves newer prompt', vm.runInContext("$('secretCard').classList.contains('visible')", ctx));
   }
 
   const failed = results.filter((r) => !r.pass);

@@ -10752,7 +10752,8 @@ function showSecretCard(meta) {
   // A duplicate metadata push for the SAME still-open prompt (e.g. a
   // reconnect/poll tick re-announcing it) must not clobber what the user is
   // actively typing, or bump the generation and strand an in-flight submit.
-  const samePrompt = _secretActiveSessionId === sid && _secretId && meta.secret_id && _secretId === meta.secret_id;
+  const samePrompt = _secretActiveSessionId === sid && _secretId && meta.secret_id
+    && _secretId === meta.secret_id && _secretStreamId === (meta.stream_id || null);
   _secretActiveSessionId = sid;
   _secretId = meta.secret_id || null;
   _secretStreamId = meta.stream_id || null;
@@ -10804,8 +10805,8 @@ function showSecretCard(meta) {
   }
 
   const input = $("secretInput");
-  if (input) { input.value = ''; input.disabled = false; }
-  _secretSetControlsDisabled(false);
+  if (input && !samePrompt) { input.value = ''; input.disabled = false; }
+  if (!samePrompt) _secretSetControlsDisabled(false);
   card.classList.add("visible");
   if (typeof applyLocaleToDOM === "function") applyLocaleToDOM();
   if (input && document.activeElement !== $('msg')) {
@@ -10957,9 +10958,10 @@ async function checkSecretPendingOnce(sid) {
   // One-shot reconciliation on session mount / switch / reconnect: render a card
   // for a session already blocked on a credential, or take a stale one down.
   if (!sid) return;
+  const generation = _secretPromptGeneration;
   try {
     const data = await api("/api/secret/pending?session_id=" + encodeURIComponent(sid), {timeoutToast: false});
-    if (!S.session || S.session.session_id !== sid) return;
+    if (!S.session || S.session.session_id !== sid || generation !== _secretPromptGeneration) return;
     _applySecretPendingSnapshot(sid, data && data.pending);
   } catch (_) { /* absent endpoint / stale session — leave any live card standing */ }
 }
@@ -10985,11 +10987,14 @@ function _applySecretPendingSnapshot(sid, pending) {
 var _secretFallbackTimer = null;
 let _secretFallbackPollInFlight = false;
 let _secretPollingSessionId = null;
+let _secretPollingEpoch = 0;
 let _secretProfilePausedSessionId = null;
 
 function startSecretPolling(sid) {
   stopSecretPolling();
   _secretPollingSessionId = sid || null;
+  const pollingEpoch = _secretPollingEpoch;
+  _secretProfilePausedSessionId = null;
   // Mirrors _startClarifyFallbackPoll: HTTP polling instead of the
   // implemented /api/secret/stream SSE endpoint, for the same reason
   // clarify/approval use polling — the browser's per-origin HTTP/1.1
@@ -11001,11 +11006,14 @@ function startSecretPolling(sid) {
     if (!S.session || S.session.session_id !== sid) { stopSecretPolling(); _hideSecretCardIfOwner(sid); return; }
     if (_secretFallbackPollInFlight) return;
     _secretFallbackPollInFlight = true;
+    const promptGeneration = _secretPromptGeneration;
     try {
       const data = await api("/api/secret/pending?session_id=" + encodeURIComponent(sid), {timeoutToast: false});
-      if (!S.session || S.session.session_id !== sid) return;
+      if (!S.session || S.session.session_id !== sid || pollingEpoch !== _secretPollingEpoch
+          || promptGeneration !== _secretPromptGeneration) return;
       _applySecretPendingSnapshot(sid, data && data.pending);
     } catch (e) {
+      if (pollingEpoch !== _secretPollingEpoch || promptGeneration !== _secretPromptGeneration) return;
       if (typeof _sessionProfileMismatchFromError === "function" && _sessionProfileMismatchFromError(e)) {
         stopSecretPolling();
         _secretProfilePausedSessionId = sid;
@@ -11015,7 +11023,7 @@ function startSecretPolling(sid) {
       if (status === 404) { stopSecretPolling(); _hideSecretCardIfOwner(sid); }
       // Other failures: leave any live card standing and retry on the next tick.
     } finally {
-      _secretFallbackPollInFlight = false;
+      if (pollingEpoch === _secretPollingEpoch) _secretFallbackPollInFlight = false;
     }
   };
   _secretFallbackTimer = setInterval(_tick, 3000);
@@ -11028,6 +11036,7 @@ function stopSecretPollingForSession(sid) {
 }
 
 function stopSecretPolling() {
+  _secretPollingEpoch++;
   if (_secretFallbackTimer) { clearInterval(_secretFallbackTimer); _secretFallbackTimer = null; }
   _secretFallbackPollInFlight = false;
   _secretPollingSessionId = null;

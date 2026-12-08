@@ -49,7 +49,7 @@ not be set up from the browser. The WebUI now binds a per-turn callback.
   journal, any SSE payload, logs, `localStorage`, or a URL.** Only non-secret
   metadata is published. The browser wipes the input on every exit.
 - **Persistence happens in the owning profile's worker context.** The agent
-  worker thread's process `HERMES_HOME` is pinned to the turn's profile, so
+  worker uses an explicit profile-home override and stamped secret scope, so
   `save_env_value_secure` writes to that profile's `.env`. The HTTP responder
   never writes the credential itself; it only unblocks the worker.
 - **Cross-profile responses are refused** by the shared POST/GET
@@ -68,19 +68,26 @@ not be set up from the browser. The WebUI now binds a per-turn callback.
 
 ### Note on `os.environ`
 
-`save_env_value_secure` writes the value to the profile `.env` **and** exports it
-into the process environment so the skill's own commands can read it — this
-matches the Agent's canonical CLI/gateway capture
-(`gateway/session_secret_prompt.py`). Reads elsewhere go through
-`agent.secret_scope.get_secret`, which is profile-scoped under multiplexing.
+The WebUI forces context-local multiplex semantics while calling the canonical
+saver, including for the default profile. This prevents publication into shared
+`os.environ`. A correctly stamped requesting turn's scope is preserved and
+updated in place, so `agent.secret_scope.get_secret` can use the saved value in
+the same turn without discarding other credentials. Missing safety primitives,
+missing absolute profile homes, and mismatched scope owners fail closed.
+
+Responses are constructed from typed status fields and the requested variable
+name, never arbitrary saver output or exception text. The browser reports a
+successful save only after persistence is confirmed.
 
 ## Supported surface and known gaps
 
 - **Supported:** the in-process WebUI local-chat backend
   (`api/streaming.py::_run_agent_streaming`), which is the installed legacy
   runtime's chat path. Desktop and narrow/mobile widths; reconnect and session
-  switching via the chat-stream replay plus the one-shot `GET /api/secret/pending`
-  reconciliation.
+  switching via chat-stream metadata and periodic `GET /api/secret/pending`
+  reconciliation. Polling avoids exhausting HTTP/1.1 connections alongside the
+  existing session and approval streams. Duplicate metadata preserves a typed
+  draft; session switches wipe it. Stale HTTP responses cannot clear newer forms.
 - **Not implemented (explicit gap):** native gateway-session transport. When a
   session is driven through the gateway process (`api/gateway_sessions.py`), the
   Agent emits its own `secret` server→client request frame; the WebUI gateway

@@ -39,7 +39,7 @@ def _cleanup(sp):
     sp._gateway_notify_cbs.clear()
 
 
-def _post(monkeypatch, path, body, *, visible=True, session_profile="default"):
+def _post(monkeypatch, path, body, *, visible=True, session_profile="default", profile_home=""):
     """Drive ``handle_post`` end to end; returns (kind, status, payload) replies."""
     import api.routes as routes
 
@@ -66,7 +66,7 @@ def _post(monkeypatch, path, body, *, visible=True, session_profile="default"):
     # The handler re-checks the exact owning profile home at the point of use
     # (on top of the session-visibility gate above); pin it to match the
     # entries these tests register with no explicit profile_home ("").
-    monkeypatch.setattr("api.profiles.get_active_hermes_home", lambda: "", raising=False)
+    monkeypatch.setattr("api.profiles.get_active_hermes_home", lambda: profile_home, raising=False)
 
     class _PostHandler:
         headers = {"Content-Type": "application/json"}
@@ -85,7 +85,7 @@ def _only(replies):
 
 
 # ── happy path ───────────────────────────────────────────────────────────────
-def test_respond_delivers_to_waiting_worker_and_returns_safe_status(monkeypatch, sp):
+def test_respond_delivers_to_waiting_worker_and_returns_safe_status(monkeypatch, sp, tmp_path):
     """A real worker waits on the callback; the HTTP respond hands it the value,
     the worker persists via a stubbed save, and the response carries no secret."""
     saved = {}
@@ -93,7 +93,7 @@ def test_respond_delivers_to_waiting_worker_and_returns_safe_status(monkeypatch,
         "hermes_cli.config.save_env_value_secure",
         lambda key, value: saved.update(key=key, value=value) or {"success": True, "stored_as": key, "validated": False},
     )
-    cb = sp.make_capture_callback(session_id=SID, stream_id=STREAM, profile="default", timeout=10)
+    cb = sp.make_capture_callback(session_id=SID, stream_id=STREAM, profile="default", profile_home=str(tmp_path), timeout=10)
     box = {}
     t = threading.Thread(target=lambda: box.update(r=cb(VAR, "Enter", {"skill_name": "demo"})))
     t.start()
@@ -106,7 +106,7 @@ def test_respond_delivers_to_waiting_worker_and_returns_safe_status(monkeypatch,
 
     kind, status, payload = _only(_post(monkeypatch, "/api/secret/respond", {
         "session_id": SID, "secret_id": pending["secret_id"], "stream_id": STREAM, "value": CANARY,
-    }))
+    }, profile_home=str(tmp_path)))
     t.join(10)
 
     assert status == 200 and payload["ok"] is True and payload["accepted"] is True

@@ -37,6 +37,7 @@ import queue
 import threading
 import time
 import uuid
+from pathlib import Path
 from typing import Callable, Optional
 
 from api.session_events import publish_session_list_changed
@@ -374,21 +375,17 @@ def _skipped(var_name: str) -> dict:
     }
 
 
-_SAVE_RESULT_ALLOWED_KEYS = ("success", "stored_as", "validated")
+def _whitelist_save_result(saved: dict, var_name: str) -> dict:
+    """Construct status from typed booleans and the requested variable only.
 
-
-def _whitelist_save_result(saved: dict) -> dict:
-    """Keep only the known-safe status keys from the saver's return dict.
-
-    ``save_env_value_secure`` (and whatever it delegates to) is an
-    implementation detail of the installed runtime; trusting its dict shape
-    unchecked would let an unexpected key (or a future change that echoes the
-    value for debugging) reach the Agent's tool-result channel. Only the
-    fields this module itself understands ever cross that boundary.
+    Even a known field name must not carry an arbitrary saver string.
     """
-    if not isinstance(saved, dict):
-        return {}
-    return {k: saved[k] for k in _SAVE_RESULT_ALLOWED_KEYS if k in saved}
+    saved = saved if isinstance(saved, dict) else {}
+    return {
+        "success": saved.get("success") is True,
+        "stored_as": var_name,
+        "validated": saved.get("validated") is True,
+    }
 
 
 def _persist_secret_value(var_name: str, value: str, profile_home: str) -> dict:
@@ -411,6 +408,7 @@ def _persist_secret_value(var_name: str, value: str, profile_home: str) -> dict:
         from hermes_constants import set_hermes_home_override, reset_hermes_home_override
         from agent.secret_scope import (
             set_secret_scope, reset_secret_scope,
+            current_secret_scope, current_secret_scope_home,
             set_multiplex_context, reset_multiplex_context,
         )
         from hermes_cli.config import save_env_value_secure
@@ -419,9 +417,21 @@ def _persist_secret_value(var_name: str, value: str, profile_home: str) -> dict:
             "installed runtime does not expose the profile-scoped secret-save primitives"
         ) from exc
 
-    home = str(profile_home or "") or None
+    home = str(profile_home or "")
+    if not home or not Path(home).is_absolute():
+        raise SecretSafetyUnsupported("an explicit absolute profile home is required")
+    # Keep the requesting turn's mapping: the canonical saver publishes into
+    # it in place. A throwaway mapping would strand the credential until the
+    # next turn, even though skill setup reported success.
+    caller_scope = current_secret_scope()
+    caller_home = current_secret_scope_home()
+    if caller_scope is not None and caller_home != home:
+        raise SecretSafetyUnsupported("secret scope does not belong to the requesting profile")
+    if caller_scope is not None and not isinstance(caller_scope, dict):
+        raise SecretSafetyUnsupported("requesting secret scope is not mutable")
+    scope = caller_scope if caller_scope is not None else {}
     home_token = set_hermes_home_override(home)
-    scope_token = set_secret_scope({}, profile_home=home)
+    scope_token = set_secret_scope(scope, profile_home=home)
     multiplex_token = set_multiplex_context(True)
     try:
         saved = save_env_value_secure(var_name, value)
@@ -429,7 +439,7 @@ def _persist_secret_value(var_name: str, value: str, profile_home: str) -> dict:
         reset_multiplex_context(multiplex_token)
         reset_secret_scope(scope_token)
         reset_hermes_home_override(home_token)
-    return _whitelist_save_result(saved)
+    return _whitelist_save_result(saved, var_name)
 
 
 def make_capture_callback(

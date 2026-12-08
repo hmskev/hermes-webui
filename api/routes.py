@@ -28003,12 +28003,13 @@ def _handle_secret_sse_stream(handler, parsed):
         _secret_sse_subscribers as _secret_subs,
         _pending as _secret_pending_map,
     )
+    profile_home = _request_profile_home()
     q = queue.Queue(maxsize=16)
     initial_pending = None
     with _secret_lock:
         _secret_subs.setdefault(sid, []).append(q)
         entry = _secret_pending_map.get(sid)
-        if entry is not None:
+        if entry is not None and entry.profile_home == profile_home:
             initial_pending = dict(entry.public_data)
 
     handler.send_response(200)
@@ -28032,7 +28033,9 @@ def _handle_secret_sse_stream(handler, parsed):
                 continue
             if payload is None:
                 break
-            _sse(handler, 'secret', payload)
+            # Queue notifications can outlive a profile retarget or prompt
+            # replacement; re-read only this request's authoritative owner.
+            _sse(handler, 'secret', {"pending": get_secret_pending(sid, profile_home)})
     except _CLIENT_DISCONNECT_ERRORS:
         pass
     finally:
