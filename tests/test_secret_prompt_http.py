@@ -63,6 +63,10 @@ def _post(monkeypatch, path, body, *, visible=True, session_profile="default"):
         routes, "_session_visible_to_active_profile",
         lambda prof, handler=None: visible, raising=False,
     )
+    # The handler re-checks the exact owning profile home at the point of use
+    # (on top of the session-visibility gate above); pin it to match the
+    # entries these tests register with no explicit profile_home ("").
+    monkeypatch.setattr("api.profiles.get_active_hermes_home", lambda: "", raising=False)
 
     class _PostHandler:
         headers = {"Content-Type": "application/json"}
@@ -216,6 +220,7 @@ def test_pending_get_returns_metadata_only(monkeypatch, sp):
     replies = []
     monkeypatch.setattr(routes, "j", lambda _h, obj, *a, **k: replies.append(obj) or True)
     monkeypatch.setattr(routes, "bad", lambda _h, msg, *a, **k: replies.append({"error": msg}) or True)
+    monkeypatch.setattr("api.profiles.get_active_hermes_home", lambda: "/a/private/home", raising=False)
 
     class _H:
         headers = {}

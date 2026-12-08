@@ -145,6 +145,37 @@ class TestSecretCardJS:
         )
         assert "checkSecretPendingOnce(sid)" in self.js
 
+    def test_secret_polling_wired_into_session_switch(self):
+        # A real fallback-poll lifecycle (mirroring approval/clarify) so an
+        # external-browser resolution or an expiry reaches a reconnecting or
+        # session-switching tab's card without a page reload.
+        assert "function startSecretPolling(sid)" in self.js
+        assert "function stopSecretPolling()" in self.js
+        assert "function stopSecretPollingForSession(sid)" in self.js
+        mount_sites = self.js.count("startSecretPolling(sid)") + self.js.count("startSecretPolling(activeSid)")
+        assert mount_sites >= 2, "startSecretPolling must be wired at session-mount call sites"
+
+    def test_secret_card_hidden_on_session_switch_teardown(self):
+        sessions_js = _read(os.path.join(_HERE, "..", "static", "sessions.js"))
+        assert "if(typeof stopSecretPolling==='function') stopSecretPolling();" in sessions_js
+        assert "if(typeof hideSecretCard==='function') hideSecretCard();" in sessions_js
+
+    def test_no_success_toast_without_confirmed_store(self):
+        body = self._fn("async function respondSecret(")
+        assert "result.stored === true" in body, (
+            "a success toast must require an explicit confirmed store, not just ok:true"
+        )
+
+    def test_cancel_snapshots_owner_before_hide(self):
+        body = self._fn("async function cancelSecret(")
+        snapshot_idx = body.index("const secretId = _secretId;")
+        stream_idx = body.index("const streamId = _secretStreamId;")
+        hide_idx = body.index("hideSecretCard();")
+        assert snapshot_idx < hide_idx and stream_idx < hide_idx, (
+            "the owner (secret_id/stream_id) must be read BEFORE hideSecretCard() "
+            "clears them, or cancel sends an empty stream_id"
+        )
+
 
 class TestCardStylingAndI18n:
     def test_css_present(self):

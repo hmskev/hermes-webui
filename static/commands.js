@@ -1693,6 +1693,7 @@ async function cmdGoal(args){
     if(typeof saveInflightState==='function')saveInflightState(activeSid,{streamId:r.stream_id,messages:INFLIGHT[activeSid].messages,uploaded:[],toolCalls:[]});
     startApprovalPolling(activeSid);
     startClarifyPolling(activeSid);
+    if(typeof startSecretPolling==='function') startSecretPolling(activeSid);
     if(typeof _fetchYoloState==='function')_fetchYoloState(activeSid);
     attachLiveStream(activeSid,r.stream_id,[]);
     if(typeof renderSessionList==='function')void renderSessionList();

@@ -27949,15 +27949,34 @@ def _handle_clarify_sse_stream(handler, parsed):
         clarify_sse_unsubscribe(sid, q)
 
 
+def _request_profile_home() -> str:
+    """Resolve the requesting profile's exact home path for secret-owner checks.
+
+    Uses ``get_active_hermes_home()`` (per-request thread-local profile, #798)
+    rather than the request's ``profile`` *name* -- a profile rename/retarget
+    must not silently keep matching a pending entry recorded under the old
+    home, which a name-only comparison could miss.
+    """
+    try:
+        from api.profiles import get_active_hermes_home
+
+        return str(get_active_hermes_home())
+    except Exception:
+        return ""
+
+
 def _handle_secret_pending(handler, parsed):
     """Return the non-secret view of the pending secret prompt for a session.
 
     The request's session_id has already passed the profile-visibility gate
     (``_guard_request_session_visibility``), so a cross-profile peek is refused
-    before this handler runs. The payload carries only metadata, never a value.
+    before this handler runs. This additionally re-checks the exact owning
+    profile home at the point of use (see ``_request_profile_home``), since
+    session visibility alone does not guarantee the same home if a profile
+    was renamed/retargeted. The payload carries only metadata, never a value.
     """
     sid = parse_qs(parsed.query).get("session_id", [""])[0]
-    pending = get_secret_pending(sid) if sid else None
+    pending = get_secret_pending(sid, _request_profile_home()) if sid else None
     return j(handler, {"pending": pending})
 
 
@@ -28038,12 +28057,13 @@ def _handle_secret_respond(handler, body):
         return bad(handler, "secret_id is required")
     stream_id = body.get("stream_id")
     stream_id = str(stream_id) if stream_id not in (None, "") else None
+    profile_home = _request_profile_home()
 
     # Explicit decline (the Cancel button): unblock the worker as skipped
-    # without ever carrying a value. Validated for id/stream so a stale cancel
-    # cannot tear down a newer prompt.
+    # without ever carrying a value. Validated for id/stream/profile so a
+    # stale or wrong-owner cancel cannot tear down a newer/foreign prompt.
     if body.get("cancel") is True or str(body.get("action") or "") == "cancel":
-        result = cancel_secret(sid, secret_id, stream_id=stream_id)
+        result = cancel_secret(sid, secret_id, stream_id=stream_id, profile_home=profile_home)
         if not (isinstance(result, dict) and result.get("accepted")):
             return j(handler, {
                 "ok": False, "accepted": False,
@@ -28060,7 +28080,7 @@ def _handle_secret_respond(handler, body):
     if not isinstance(value, str) or not value:
         return bad(handler, "value is required")
 
-    result = deliver_secret(sid, secret_id, value, stream_id=stream_id)
+    result = deliver_secret(sid, secret_id, value, stream_id=stream_id, profile_home=profile_home)
     del value  # drop our reference immediately after handing it to the worker
 
     if not (isinstance(result, dict) and result.get("accepted")):

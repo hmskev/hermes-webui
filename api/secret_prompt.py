@@ -44,6 +44,18 @@ from api.session_events import publish_session_list_changed
 _logger = logging.getLogger("api.secret_prompt")
 
 
+class SecretSafetyUnsupported(RuntimeError):
+    """The installed runtime does not expose the profile-scoped secret-save
+    primitives (``set_hermes_home_override`` / ``set_secret_scope`` /
+    ``set_multiplex_context``) this module's isolation guarantee depends on.
+
+    Raised instead of silently falling through to an unscoped
+    ``save_env_value_secure`` call, which could publish the value into the
+    shared process ``os.environ`` under multiplexing. Callers must treat this
+    as a save failure (fail closed), never as success.
+    """
+
+
 # Matches ``gateway/session_secret_prompt.py::SECRET_TIMEOUT_S`` (main's CLI
 # secret-panel deadline) so the browser prompt expires on the same clock the
 # agent-side capture would have used in the classic CLI.
@@ -210,11 +222,23 @@ def register_pending(session_key: str, data: dict) -> _SecretEntry:
     return entry
 
 
-def get_pending(session_key: str) -> dict | None:
-    """Return the non-secret view of the pending secret request, if any."""
+def get_pending(session_key: str, profile_home: str | None = None) -> dict | None:
+    """Return the non-secret view of the pending secret request, if any.
+
+    When ``profile_home`` is supplied (the HTTP ``/api/secret/pending`` path
+    always supplies it, resolved from the request's own active profile) it
+    must exactly match the entry's owning home or this returns ``None`` --
+    the session-level profile-visibility gate upstream is not sufficient on
+    its own (a session can be revisited by a renamed/retargeted profile).
+    Internal/trusted callers that omit it get the unchecked legacy view.
+    """
     with _lock:
         entry = _pending.get(session_key)
-        return dict(entry.public_data) if entry is not None else None
+        if entry is None:
+            return None
+        if profile_home is not None and str(profile_home) != entry.profile_home:
+            return None
+        return dict(entry.public_data)
 
 
 def has_pending(session_key: str) -> bool:
@@ -236,6 +260,15 @@ def await_value(entry: _SecretEntry, timeout: float, cancel_fn: Callable[[], boo
     """
     deadline = None if timeout <= 0 else time.monotonic() + timeout
     while True:
+        # Check the event BEFORE consulting cancel_fn(): a delivery can land in
+        # the same instant a Stop/cancel request is observed, and the delivered
+        # value must always win that race. Checking cancel_fn() first would
+        # drop an already-delivered value on the floor -- never persisted, and
+        # never wiped from entry._value either (the HTTP responder would then
+        # block its full handshake timeout for a done_event that never fires).
+        if entry.value_event.is_set():
+            with _lock:
+                return (entry._value, True) if entry.delivered else (None, False)
         if cancel_fn():
             return None, False
         wait_for = 1.0
@@ -262,6 +295,7 @@ def retire(session_key: str, entry: _SecretEntry) -> None:
     with _lock:
         if _pending.get(session_key) is entry and not entry.consumed:
             _pending.pop(session_key, None)
+            entry._value = None  # defensive: nothing should be held here, but never leave it
             _secret_sse_notify(session_key, None)
         else:
             return
@@ -276,13 +310,37 @@ def report_save_result(entry: _SecretEntry, result: dict) -> None:
     entry.done_event.set()
 
 
-def cancel(session_key: str, secret_id: str, *, stream_id: str | None = None) -> dict:
+def _owner_mismatch(entry: "_SecretEntry", stream_id: str | None, profile_home: str | None) -> str | None:
+    """Return a refusal reason when the caller's claimed owner identity does not
+    exactly match the pending entry's, or ``None`` when it matches.
+
+    Both ``stream_id`` and ``profile_home`` are MANDATORY here (not optional
+    client-supplied fields the caller can omit to skip the check): a request's
+    ``session_id`` having already passed the profile-visibility gate at the
+    HTTP dispatch layer is not sufficient on its own -- a session can be
+    revisited by a renamed/retargeted profile, and a run/stream can rotate
+    within a session, so the exact run and profile-home identity are checked
+    again here, at the point of use.
+    """
+    if not stream_id:
+        return "stream_id_required"
+    if str(stream_id) != entry.stream_id:
+        return "wrong_stream"
+    if profile_home is None:
+        return "profile_required"
+    if str(profile_home) != entry.profile_home:
+        return "profile_mismatch"
+    return None
+
+
+def cancel(session_key: str, secret_id: str, *, stream_id: str | None = None, profile_home: str | None = None) -> dict:
     """Decline a pending secret prompt from the browser (the Cancel button).
 
-    Validates the prompt id (and stream, when supplied) so a stale cancel can
-    never tear down a newer prompt, then unblocks the waiting worker as a
-    cancellation — the skill setup is reported skipped, exactly as a timeout
-    would be. Fails closed on any mismatch.
+    Validates the prompt id, the owning stream and the owning profile home so
+    a stale cancel can never tear down a newer prompt or one belonging to a
+    different run/profile, then unblocks the waiting worker as a cancellation
+    — the skill setup is reported skipped, exactly as a timeout would be.
+    Fails closed on any mismatch.
     """
     secret_id = str(secret_id or "")
     with _lock:
@@ -293,8 +351,9 @@ def cancel(session_key: str, secret_id: str, *, stream_id: str | None = None) ->
             return {"accepted": False, "reason": "already_answered"}
         if not secret_id or secret_id != entry.secret_id:
             return {"accepted": False, "reason": "stale"}
-        if stream_id is not None and str(stream_id) != entry.stream_id:
-            return {"accepted": False, "reason": "wrong_stream"}
+        mismatch = _owner_mismatch(entry, stream_id, profile_home)
+        if mismatch:
+            return {"accepted": False, "reason": mismatch}
         entry.consumed = True
         # delivered stays False, so await_value returns (None, False) -> skipped.
         if _pending.get(session_key) is entry:
@@ -313,6 +372,64 @@ def _skipped(var_name: str) -> dict:
         "validated": False, "skipped": True,
         "message": "Secret setup was skipped.",
     }
+
+
+_SAVE_RESULT_ALLOWED_KEYS = ("success", "stored_as", "validated")
+
+
+def _whitelist_save_result(saved: dict) -> dict:
+    """Keep only the known-safe status keys from the saver's return dict.
+
+    ``save_env_value_secure`` (and whatever it delegates to) is an
+    implementation detail of the installed runtime; trusting its dict shape
+    unchecked would let an unexpected key (or a future change that echoes the
+    value for debugging) reach the Agent's tool-result channel. Only the
+    fields this module itself understands ever cross that boundary.
+    """
+    if not isinstance(saved, dict):
+        return {}
+    return {k: saved[k] for k in _SAVE_RESULT_ALLOWED_KEYS if k in saved}
+
+
+def _persist_secret_value(var_name: str, value: str, profile_home: str) -> dict:
+    """Persist a delivered secret via the canonical saver, under a verified,
+    profile-scoped context.
+
+    Stamps the owning profile's home (``set_hermes_home_override``), installs
+    a secret scope bound to that home (``set_secret_scope``), and forces
+    multiplex semantics for the save (``set_multiplex_context(True)``) so
+    ``save_env_value_secure``'s own ``_publish_env_value`` mirror treats this
+    write as routed and never falls through to the shared ``os.environ`` --
+    including for the default/root profile, which is otherwise
+    indistinguishable from "no scope installed" to that mirror.
+
+    Fails closed: if the installed runtime does not expose these primitives,
+    this raises :class:`SecretSafetyUnsupported` rather than calling the saver
+    unscoped.
+    """
+    try:
+        from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+        from agent.secret_scope import (
+            set_secret_scope, reset_secret_scope,
+            set_multiplex_context, reset_multiplex_context,
+        )
+        from hermes_cli.config import save_env_value_secure
+    except ImportError as exc:
+        raise SecretSafetyUnsupported(
+            "installed runtime does not expose the profile-scoped secret-save primitives"
+        ) from exc
+
+    home = str(profile_home or "") or None
+    home_token = set_hermes_home_override(home)
+    scope_token = set_secret_scope({}, profile_home=home)
+    multiplex_token = set_multiplex_context(True)
+    try:
+        saved = save_env_value_secure(var_name, value)
+    finally:
+        reset_multiplex_context(multiplex_token)
+        reset_secret_scope(scope_token)
+        reset_hermes_home_override(home_token)
+    return _whitelist_save_result(saved)
 
 
 def make_capture_callback(
@@ -374,15 +491,16 @@ def make_capture_callback(
             retire(session_id, entry)
             return _skipped(var_name)
         try:
-            from hermes_cli.config import save_env_value_secure
-            saved = save_env_value_secure(var_name, value)
+            saved = _persist_secret_value(var_name, value, profile_home)
             result = {
                 **saved, "skipped": False, "accepted": True,
                 "message": "Secret stored securely. The secret value was not exposed to the model.",
             }
         except Exception:
-            # Fail closed: report not-stored, never echo the value.
-            log.warning("Secret capture save failed for %s", var_name, exc_info=True)
+            # Fail closed: report not-stored. Deliberately no exc_info/exception
+            # text in the log line -- a saver exception's message could itself
+            # contain the raw value (e.g. a validator echoing the bad input).
+            log.warning("Secret capture save failed for %s", var_name)
             result = {
                 "success": False, "stored_as": str(var_name or ""), "validated": False,
                 "skipped": True, "accepted": True,
@@ -396,12 +514,13 @@ def make_capture_callback(
     return _callback
 
 
-def deliver(session_key: str, secret_id: str, value: str, *, stream_id: str | None = None) -> dict:
+def deliver(session_key: str, secret_id: str, value: str, *, stream_id: str | None = None, profile_home: str | None = None) -> dict:
     """Deliver a browser-supplied secret to the waiting worker (responder side).
 
     Validates the delivery against the still-pending entry and fails closed on
-    any mismatch (stale/replayed/wrong-stream/wrong-prompt). On success, hands the
-    value to the worker and waits (bounded) for the worker's safe save result.
+    any mismatch (stale/replayed/wrong-stream/wrong-profile/expired). On
+    success, hands the value to the worker and waits (bounded) for the
+    worker's safe save result.
 
     Returns a dict with ``accepted`` plus non-secret status fields. Never logs or
     returns the raw value.
@@ -416,19 +535,37 @@ def deliver(session_key: str, secret_id: str, value: str, *, stream_id: str | No
         if not secret_id or secret_id != entry.secret_id:
             # Single-use prompt id mismatch: a stale card or a replay.
             return {"accepted": False, "reason": "stale"}
-        if stream_id is not None and str(stream_id) != entry.stream_id:
-            # The run that asked has rotated/ended; refuse rather than feed a
-            # value to a different run.
-            return {"accepted": False, "reason": "wrong_stream"}
-        # Claim the entry single-use and hand over the value, all under the lock
-        # so await_value observes delivered+value atomically.
-        entry.consumed = True
-        entry._value = str(value)
-        entry.delivered = True
-        # Remove from the pending map so a concurrent replay cannot match it.
-        if _pending.get(session_key) is entry:
-            _pending.pop(session_key, None)
-        _secret_sse_notify(session_key, None)
+        mismatch = _owner_mismatch(entry, stream_id, profile_home)
+        if mismatch:
+            return {"accepted": False, "reason": mismatch}
+        # Deadline check happens HERE, under the lock, at the moment of
+        # acceptance -- not just by the worker-side waiter. Without this, a
+        # value that lands just after the worker's own deadline fires (but
+        # before it has woken up and retired the entry) would be accepted and
+        # silently swallowed: delivered=True is set, but no one is listening
+        # for it anymore, and the browser gets a false "stored_as" success.
+        expires_at = float(entry.public_data.get("expires_at") or 0)
+        if expires_at and time.time() > expires_at:
+            entry.consumed = True
+            if _pending.get(session_key) is entry:
+                _pending.pop(session_key, None)
+            _secret_sse_notify(session_key, None)
+            expired = True
+        else:
+            expired = False
+            # Claim the entry single-use and hand over the value, all under the
+            # lock so await_value observes delivered+value atomically.
+            entry.consumed = True
+            entry._value = str(value)
+            entry.delivered = True
+            # Remove from the pending map so a concurrent replay cannot match it.
+            if _pending.get(session_key) is entry:
+                _pending.pop(session_key, None)
+            _secret_sse_notify(session_key, None)
+    if expired:
+        entry.value_event.set()  # unblock the worker's own deadline wait promptly
+        publish_session_list_changed("attention_resolved")
+        return {"accepted": False, "reason": "expired"}
     entry.value_event.set()
     publish_session_list_changed("attention_resolved")
     # Wait (bounded) for the worker to persist and report a safe result.

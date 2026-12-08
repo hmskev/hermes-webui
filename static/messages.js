@@ -2123,6 +2123,7 @@ async function send(){
     });
     _runOptionalPreStartUiStep('startApprovalPolling.prestart', ()=>startApprovalPolling(activeSid));
     _runOptionalPreStartUiStep('startClarifyPolling.prestart', ()=>startClarifyPolling(activeSid));
+    _runOptionalPreStartUiStep('startSecretPolling.prestart', ()=>{ if(typeof startSecretPolling==='function') startSecretPolling(activeSid); });
     _runOptionalPreStartUiStep('fetchYoloState.prestart', ()=>_fetchYoloState(activeSid));  // sync YOLO pill with backend state
     S.activeStreamId = null;  // will be set after stream starts
     _runOptionalPreStartUiStep('updateSendBtn.prestart', ()=>{
@@ -9561,7 +9562,7 @@ function _attachServerInitiatedStream(sid, streamId, recovered) {
     if (typeof syncTopbar === 'function') syncTopbar();
     if (typeof startApprovalPolling === 'function') startApprovalPolling(sid);
     if (typeof startClarifyPolling === 'function') startClarifyPolling(sid);
-    if (typeof checkSecretPendingOnce === 'function') checkSecretPendingOnce(sid);
+    if (typeof startSecretPolling === 'function') startSecretPolling(sid);
     if (typeof attachLiveStream === 'function') {
       attachLiveStream(
         sid, streamId,
@@ -9900,7 +9901,7 @@ function startSessionStream(sid) {
         if (typeof syncTopbar === 'function') syncTopbar();
         if (typeof startApprovalPolling === 'function') startApprovalPolling(sid);
         if (typeof startClarifyPolling === 'function') startClarifyPolling(sid);
-        if (typeof checkSecretPendingOnce === 'function') checkSecretPendingOnce(sid);
+        if (typeof startSecretPolling === 'function') startSecretPolling(sid);
         if (typeof attachLiveStream === 'function') {
           attachLiveStream(
             sid, streamId,
@@ -10604,6 +10605,13 @@ let _secretPendingBySession = new Map();
 let _secretActiveSessionId = null;
 let _secretId = null;
 let _secretStreamId = null;
+// Bumped every time the card starts showing a DIFFERENT prompt (new secret_id)
+// or is torn down. An in-flight respond/cancel request snapshots this at send
+// time and must not touch the DOM/state if it no longer matches on return —
+// otherwise a stale async response for session A / an old prompt could hide
+// session B's card or a brand-new prompt that opened while the request was
+// still in flight.
+let _secretPromptGeneration = 0;
 
 function _secretPromptBelongsToActiveSession(sid) {
   return !!(sid && (typeof _promptActiveSessionId === 'function' ? _promptActiveSessionId() : (S.session && S.session.session_id)) === sid);
@@ -10741,9 +10749,14 @@ function showSecretCard(meta) {
   if (!_secretPromptBelongsToActiveSession(sid)) return;
   const card = _ensureSecretCardDom();
   if (!card) return;
+  // A duplicate metadata push for the SAME still-open prompt (e.g. a
+  // reconnect/poll tick re-announcing it) must not clobber what the user is
+  // actively typing, or bump the generation and strand an in-flight submit.
+  const samePrompt = _secretActiveSessionId === sid && _secretId && meta.secret_id && _secretId === meta.secret_id;
   _secretActiveSessionId = sid;
   _secretId = meta.secret_id || null;
   _secretStreamId = meta.stream_id || null;
+  if (!samePrompt) _secretPromptGeneration++;
 
   const envVar = String(meta.env_var || '');
   const skill = String(meta.skill_name || '');
@@ -10815,6 +10828,7 @@ function hideSecretCard() {
   _secretActiveSessionId = null;
   _secretId = null;
   _secretStreamId = null;
+  _secretPromptGeneration++;
   if (!card) return;
   const input = $("secretInput");
   if (input) { input.value = ''; input.disabled = false; }  // wipe the value from the DOM
@@ -10827,13 +10841,29 @@ function _hideSecretCardIfOwner(sid) {
   if (!sid || _secretActiveSessionId === sid || !_secretActiveSessionId) hideSecretCard();
 }
 
+function _secretOwnerStillVisible(snapshotSid, snapshotSecretId, snapshotGeneration) {
+  // An async respond/cancel's response/catch handler must only touch shared
+  // DOM/state (hide the card, clear pending, toast) when the prompt it was
+  // sent for is STILL the one on screen. Without this, a deferred response
+  // for session A (or an old prompt in the same session) can land after the
+  // user switched to session B or a brand-new prompt opened, and would hide
+  // B's card or wipe the new prompt out from under them.
+  return _secretPromptGeneration === snapshotGeneration
+    && _secretActiveSessionId === snapshotSid
+    && _secretId === snapshotSecretId;
+}
+
 async function respondSecret() {
   const sid = _secretActiveSessionId || (S.session && S.session.session_id);
   if (!sid) return;
   const input = $("secretInput");
   const value = input ? String(input.value || '') : '';
   if (!value) { if (input) input.focus(); return; }
+  // Snapshot the full owner identity BEFORE the await — see
+  // _secretOwnerStillVisible.
   const secretId = _secretId;
+  const streamId = _secretStreamId;
+  const generation = _secretPromptGeneration;
   _secretSetControlsDisabled(true, true);
   try {
     const result = await api("/api/secret/respond", {
@@ -10841,46 +10871,72 @@ async function respondSecret() {
       body: JSON.stringify({
         session_id: sid,
         secret_id: secretId || "",
-        stream_id: _secretStreamId || "",
+        stream_id: streamId || "",
         value: value,
       }),
     });
-    if (input) input.value = '';  // wipe immediately, whatever the outcome
+    const stillVisible = _secretOwnerStillVisible(sid, secretId, generation);
+    if (stillVisible && input) input.value = '';  // wipe immediately, whatever the outcome
     if (result && result.ok) {
-      _clearSecretPendingForSession(sid);
-      hideSecretCard();
-      if (typeof showToast === "function") {
-        showToast(t('secret_saved') || "Credential saved securely.", 4000);
+      // "ok: true" only means the delivery was accepted by the waiting
+      // worker — NOT that the save is confirmed. Only `stored === true`
+      // means the value is actually persisted; `pending_confirmation` means
+      // received-but-unconfirmed (the worker just hasn't reported back yet).
+      // A success toast must never be shown for either of the other cases.
+      if (stillVisible) {
+        _clearSecretPendingForSession(sid);
+        hideSecretCard();
       }
-    } else {
+      if (typeof showToast === "function") {
+        if (result.stored === true) {
+          showToast(t('secret_saved') || "Credential saved securely.", 4000);
+        } else if (result.pending_confirmation) {
+          showToast(t('secret_received_unconfirmed') || "Credential received — confirming it was stored…", 4000);
+        } else if (result.stored === false) {
+          showToast(t('secret_store_failed') || "Credential could not be stored.", 5000);
+        }
+      }
+    } else if (stillVisible) {
       _secretSetControlsDisabled(false, false);
       const errMsg = (result && result.error) || "Credential not accepted — the agent may have already proceeded.";
       if (typeof showToast === "function") showToast(errMsg, 5000);
     }
   } catch (e) {
-    if (input) input.value = '';
+    const stillVisible = _secretOwnerStillVisible(sid, secretId, generation);
+    if (stillVisible && input) input.value = '';
     if (e && e.status === 409) {
       if (typeof _sessionProfileMismatchFromError === 'function' && _sessionProfileMismatchFromError(e)) {
-        _secretSetControlsDisabled(false, false);
-        if (typeof setStatus === "function") setStatus("Credential: session belongs to a different profile");
+        if (stillVisible) {
+          _secretSetControlsDisabled(false, false);
+          if (typeof setStatus === "function") setStatus("Credential: session belongs to a different profile");
+        }
         return;
       }
-      _clearSecretPendingForSession(sid);
-      hideSecretCard();
-      const errMsg = (e.message || "Credential prompt expired or not found.");
-      if (typeof setStatus === "function") setStatus("Credential: " + errMsg);
+      if (stillVisible) {
+        _clearSecretPendingForSession(sid);
+        hideSecretCard();
+        const errMsg = (e.message || "Credential prompt expired or not found.");
+        if (typeof setStatus === "function") setStatus("Credential: " + errMsg);
+      }
       return;
     }
-    _secretSetControlsDisabled(false, false);
-    const errMsg = (e && e.message) || "Failed to deliver credential.";
-    if (typeof setStatus === "function") setStatus("Credential: " + errMsg);
-    if (typeof showToast === "function") showToast(errMsg, 5000);
+    if (stillVisible) {
+      _secretSetControlsDisabled(false, false);
+      const errMsg = (e && e.message) || "Failed to deliver credential.";
+      if (typeof setStatus === "function") setStatus("Credential: " + errMsg);
+      if (typeof showToast === "function") showToast(errMsg, 5000);
+    }
   }
 }
 
 async function cancelSecret() {
+  // Snapshot the FULL owner identity before hiding — hideSecretCard() clears
+  // _secretActiveSessionId/_secretId/_secretStreamId, so reading them after
+  // would send an empty stream_id and let a stale cancel validate against
+  // the wrong (or no) run.
   const sid = _secretActiveSessionId || (S.session && S.session.session_id);
   const secretId = _secretId;
+  const streamId = _secretStreamId;
   _clearSecretPendingForSession(sid);
   hideSecretCard();
   if (!sid || !secretId) return;
@@ -10890,7 +10946,7 @@ async function cancelSecret() {
       body: JSON.stringify({
         session_id: sid,
         secret_id: secretId,
-        stream_id: _secretStreamId || "",
+        stream_id: streamId || "",
         cancel: true,
       }),
     });
@@ -10904,9 +10960,77 @@ async function checkSecretPendingOnce(sid) {
   try {
     const data = await api("/api/secret/pending?session_id=" + encodeURIComponent(sid), {timeoutToast: false});
     if (!S.session || S.session.session_id !== sid) return;
-    if (data && data.pending) showSecretForSession(sid, data.pending);
-    else { _clearSecretPendingForSession(sid); _hideSecretCardIfOwner(sid); }
+    _applySecretPendingSnapshot(sid, data && data.pending);
   } catch (_) { /* absent endpoint / stale session — leave any live card standing */ }
+}
+
+function _applySecretPendingSnapshot(sid, pending) {
+  // Shared by the one-shot check and the poller: expiry is enforced
+  // CLIENT-side too (not only by the worker's own deadline) so a prompt the
+  // browser is still showing past its `expires_at` cannot be submitted —
+  // the server will refuse it as expired anyway, but the card must reflect
+  // that rather than invite a doomed submit.
+  if (pending && typeof pending.expires_at === 'number' && pending.expires_at > 0
+      && (Date.now() / 1000) > pending.expires_at) {
+    pending = null;
+  }
+  if (pending) {
+    showSecretForSession(sid, pending);
+  } else {
+    _clearSecretPendingForSession(sid);
+    _hideSecretCardIfOwner(sid);
+  }
+}
+
+var _secretFallbackTimer = null;
+let _secretFallbackPollInFlight = false;
+let _secretPollingSessionId = null;
+let _secretProfilePausedSessionId = null;
+
+function startSecretPolling(sid) {
+  stopSecretPolling();
+  _secretPollingSessionId = sid || null;
+  // Mirrors _startClarifyFallbackPoll: HTTP polling instead of the
+  // implemented /api/secret/stream SSE endpoint, for the same reason
+  // clarify/approval use polling — the browser's per-origin HTTP/1.1
+  // connection pool is already saturated by the other persistent SSE
+  // streams, so a 4th+ long-lived connection here would starve fetch().
+  // This is also what makes an externally-resolved/expired prompt (another
+  // tab, or the deadline passing) reach this card without a page reload.
+  const _tick = async () => {
+    if (!S.session || S.session.session_id !== sid) { stopSecretPolling(); _hideSecretCardIfOwner(sid); return; }
+    if (_secretFallbackPollInFlight) return;
+    _secretFallbackPollInFlight = true;
+    try {
+      const data = await api("/api/secret/pending?session_id=" + encodeURIComponent(sid), {timeoutToast: false});
+      if (!S.session || S.session.session_id !== sid) return;
+      _applySecretPendingSnapshot(sid, data && data.pending);
+    } catch (e) {
+      if (typeof _sessionProfileMismatchFromError === "function" && _sessionProfileMismatchFromError(e)) {
+        stopSecretPolling();
+        _secretProfilePausedSessionId = sid;
+        return;
+      }
+      const status = (e && typeof e.status === "number") ? e.status : null;
+      if (status === 404) { stopSecretPolling(); _hideSecretCardIfOwner(sid); }
+      // Other failures: leave any live card standing and retry on the next tick.
+    } finally {
+      _secretFallbackPollInFlight = false;
+    }
+  };
+  _secretFallbackTimer = setInterval(_tick, 3000);
+  _tick();
+}
+
+function stopSecretPollingForSession(sid) {
+  if (sid && _secretPollingSessionId && _secretPollingSessionId !== sid) return;
+  stopSecretPolling();
+}
+
+function stopSecretPolling() {
+  if (_secretFallbackTimer) { clearInterval(_secretFallbackTimer); _secretFallbackTimer = null; }
+  _secretFallbackPollInFlight = false;
+  _secretPollingSessionId = null;
 }
 
 var _clarifyEventSource = null;
@@ -11058,6 +11182,8 @@ function _resumeProfilePausedPromptPollers() {
   const clarifySid = _clarifyProfilePausedSessionId;
   if (approvalSid && approvalSid === current && !_approvalPollTimer) startApprovalPolling(approvalSid);
   if (clarifySid && clarifySid === current && !_clarifyFallbackTimer) startClarifyPolling(clarifySid);
+  const secretSid = _secretProfilePausedSessionId;
+  if (secretSid && secretSid === current && !_secretFallbackTimer) startSecretPolling(secretSid);
 }
 document.addEventListener('visibilitychange', _resumeProfilePausedPromptPollers);
 window.addEventListener('focus', _resumeProfilePausedPromptPollers);

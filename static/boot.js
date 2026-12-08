@@ -95,6 +95,7 @@ async function cancelSessionStream(session){
   if(typeof _clearPendingPromptsForSession==='function') _clearPendingPromptsForSession(sid);
   if(typeof stopApprovalPollingForSession==='function') stopApprovalPollingForSession(sid);
   if(typeof stopClarifyPollingForSession==='function') stopClarifyPollingForSession(sid);
+  if(typeof stopSecretPollingForSession==='function') stopSecretPollingForSession(sid);
   if(typeof _approvalSessionId!=='undefined' && _approvalSessionId===sid){
     stopApprovalPolling();
     hideApprovalCard(true);
@@ -102,6 +103,12 @@ async function cancelSessionStream(session){
   if(typeof _clarifySessionId!=='undefined' && _clarifySessionId===sid){
     stopClarifyPolling();
     hideClarifyCard(true, 'cancelled');
+  }
+  // A Stop on the owning session's run must also unblock/clear any secret
+  // prompt it opened — the worker thread the prompt belongs to is gone.
+  if(typeof _secretActiveSessionId!=='undefined' && _secretActiveSessionId===sid){
+    if(typeof stopSecretPolling==='function') stopSecretPolling();
+    if(typeof hideSecretCard==='function') hideSecretCard();
   }
   if(typeof renderSessionList==='function') renderSessionList();
   return true;
