@@ -13,7 +13,10 @@ import stat
 import uuid
 
 from api.helpers import split_media_token_ref
-from api.media_snapshots import capture_snapshot, codex_commentary_text, snapshot_path_for_digest
+from api.media_snapshots import (
+    capture_snapshot, codex_commentary_text, snapshot_path_for_digest,
+    register_snapshot_export, snapshot_export_matches,
+)
 from api.shares import _open_share_file_nofollow, _share_dir_open_flags, _ShareMediaRefused
 
 _MEDIA_RE = re.compile(r"MEDIA:([^\s\)\]]+)")
@@ -100,10 +103,13 @@ def annotate_outbound_attachments(session, *, previous_messages=None) -> int:
                 if blob is None:
                     continue
                 name = re.sub(r'[^\w.\-]', '_', path.name)[:180] or 'attachment'
-                items.append({'id': uuid.uuid4().hex, 'ref': ref, 'name': name,
+                item = {'id': uuid.uuid4().hex, 'ref': ref, 'name': name,
                               'mime': _MIMES.get(path.suffix.lower(), 'application/octet-stream'),
                               'size': blob.stat().st_size, 'digest': digest,
-                              'session_id': session.session_id, 'profile': session.profile})
+                              'session_id': session.session_id, 'profile': session.profile}
+                if not register_snapshot_export(item):
+                    continue
+                items.append(item)
                 existing.add(ref)
                 count += 1
             except (OSError, ValueError, TypeError, AttributeError, _ShareMediaRefused):
@@ -129,6 +135,7 @@ def find_attachment(session, attachment_id):
         for item in message.get('_outbound_attachments') or []:
             if (isinstance(item, dict) and item.get('id') == attachment_id
                     and item.get('session_id') == session.session_id
-                    and item.get('profile') == session.profile):
+                    and item.get('profile') == session.profile
+                    and snapshot_export_matches(item)):
                 return item
     return None
