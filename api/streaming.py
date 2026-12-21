@@ -1674,6 +1674,16 @@ def _webui_ephemeral_system_prompt(
     if surface_prompt:
         parts.append(surface_prompt)
     parts.append(_WEBUI_PROGRESS_PROMPT)
+    parts.append(
+        'WebUI outbound attachments:\n'
+        '- To send a generated file to the user, write it under the CURRENT session workspace artifacts/ directory '
+        'and emit a standalone MEDIA:artifacts/filename.ext line in your assistant reply. '
+        'Use simple filenames without spaces. Do not use relative Markdown links or internal filesystem links. '
+        'The WebUI freezes exported bytes at turn completion and renders authenticated downloadable attachments; '
+        'PNG/JPEG/GIF/WebP receive inline previews. Other formats download only. '
+        'Only explicit exports inside this workspace artifacts/ root are eligible (50 MiB each); '
+        'never export credentials, protected runtime state, hidden files or symlinks.'
+    )
     delivery_prompt = _webui_delivery_context_prompt(config_data)
     if delivery_prompt:
         parts.append(delivery_prompt)
@@ -3229,6 +3239,8 @@ def _settle_result_messages(
     # Scrub the persisted display copy too — after the merge, so identity
     # matching above still saw the rows unchanged. (#7600)
     session.messages = _strip_oob_markers_from_messages(session.messages)
+    from api.outbound_attachments import annotate_outbound_attachments
+    annotate_outbound_attachments(session, previous_messages=previous_messages)
     _annotate_media_snapshots_for_settled_messages(session.messages)
     _compact_session_image_parts_for_persistence(session)
     _advance_truncation_watermark_after_commit(session)  # #3831

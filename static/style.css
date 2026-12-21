@@ -2749,6 +2749,9 @@
   .img-lightbox-counter{position:absolute;bottom:20px;left:50%;transform:translateX(-50%);background:rgba(0,0,0,.5);color:#fff;font-size:14px;padding:4px 14px;border-radius:12px;pointer-events:none;}
   .msg-media-link{display:inline-flex;align-items:center;gap:5px;background:var(--accent-bg);border:1px solid var(--accent-bg-strong);border-radius:6px;padding:4px 10px;font-size:13px;color:var(--accent-text);text-decoration:none;}
   .msg-media-link:hover{background:var(--accent-bg-strong);}
+  .msg-outbound-attachment{display:inline-flex;flex-direction:column;max-width:100%;margin:6px 4px 6px 0;gap:6px;vertical-align:top;}
+  .msg-outbound-attachment .msg-media-link{white-space:normal;overflow-wrap:anywhere;}
+  .msg-outbound-attachment .msg-media-img{display:block;width:auto;height:auto;max-width:min(480px,100%);max-height:420px;object-fit:contain;}
   /* Generated local image artifact (#3220): clean inline image with a
      hover/focus-revealed Download button overlaid top-right. The image keeps
      its .msg-media-img lightbox-on-click behavior; no permanent card chrome —

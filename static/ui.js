@@ -4446,6 +4446,44 @@ function _inlineMediaHtmlForRef(ref, sessionId, altText){
   if(_EXCALIDRAW_EXTS.test(ref)) return `<div class="excalidraw-inline-load" data-path="${esc(ref)}">${esc(typeof t==='function'?t('excalidraw_loading'):'Loading')} ${fname}...</div>`;
   return `<a class="msg-media-link" href="${esc(apiUrl+'&download=1')}" download="${fname}">📎 ${fname}</a>`;
 }
+function _outboundAttachmentCard(item,sid){
+  const url='api/attachment?session_id='+encodeURIComponent(sid)+'&id='+encodeURIComponent(item.id);
+  const name=esc(item.name), mime=esc(item.mime);
+  const size=esc(typeof t==='function'?t('outbound_attachment_bytes',item.size):String(item.size)+' bytes');
+  const downloadLabel=esc(typeof t==='function'?t('media_download'):'Download');
+  const preview=/^image\/(png|jpeg|gif|webp)$/.test(item.mime)
+    ? `<a href="${esc(url+'&inline=1')}" target="_blank" rel="noopener"><img class="msg-media-img" src="${esc(url+'&inline=1')}" alt="${name}" loading="lazy"></a>` : '';
+  return `<span class="msg-outbound-attachment">${preview}<a class="msg-media-link" href="${esc(url)}" download="${name}">📎 ${name} · ${mime} · ${size} · ${downloadLabel}</a></span>`;
+}
+function _stampOutboundAttachments(html,items,sid,rejections=[]){
+  const registrations=[...(Array.isArray(items)?items:[]),...rejections.map(ref=>({ref,unavailable:true}))];
+  if(!registrations.length||!sid) return html;
+  // Template contents are inert: never issue legacy path-based image requests
+  // while replacing them with authorized registrations (or refusal labels).
+  const template=document.createElement('template'); template.innerHTML=html;
+  const box=template.content;
+  for(const item of registrations){
+    if(!item||(!item.unavailable&&!/^[a-f0-9]{32}$/.test(item.id))) continue;
+    const candidates=[...box.querySelectorAll('[src],[href],[data-path]')];
+    for(const node of candidates){
+      if(!box.contains(node)||node.closest('.msg-outbound-attachment')) continue;
+      let ref=node.getAttribute('data-path');
+      if(ref===null){
+        try{
+          const url=new URL(node.getAttribute('src')||node.getAttribute('href'),document.baseURI);
+          if(!url.pathname.endsWith('/api/media')) continue;
+          ref=url.searchParams.get('path');
+        }catch(_){continue;}
+      }
+      if(ref!==item.ref) continue;
+      const target=node.closest('.msg-artifact-image,.msg-media-editor')||node;
+      const replacement=document.createElement('template');
+      replacement.innerHTML=item.unavailable?`<span class="msg-outbound-unavailable">${esc(typeof t==='function'?t('outbound_attachment_unavailable'):'Attachment unavailable')}</span>`:_outboundAttachmentCard(item,sid);
+      target.replaceWith(replacement.content);
+    }
+  }
+  return template.innerHTML;
+}
 function _renderAttachmentHtml(fname, url){
   const kind=_mediaKindForName(fname);
   if(kind==='image') return `<img class="msg-media-img" src="${esc(url)}" alt="${esc(fname)}" loading="lazy">`;
@@ -23026,6 +23064,9 @@ function renderMessages(options){
       }).join('')}</div>`;
     }
     let bodyHtml = _getCachedRender(displayContent, isUser);
+    if(!isUser && (m._outbound_attachments||m._outbound_attachment_rejections)){
+      bodyHtml=_stampOutboundAttachments(bodyHtml,m._outbound_attachments,S.session&&S.session.session_id,m._outbound_attachment_rejections||[]);
+    }
     // Message-level media snapshots: settled assistant messages carry a
     // path→digest map (written at settle time) freezing the file bytes the
     // turn emitted. Stamp it AFTER the text-keyed render cache so identical
@@ -23264,7 +23305,8 @@ function renderMessages(options){
         if(_ERR_MSG_RE.test(String(partDisplayText||'').trim())) orderedSeg.dataset.error='1';
         if(!firstSeg&&thinkingText&&window._showThinking!==false&&!((isCompactWorklogMode()||isTransparentStream())&&_assistantThinkingBelongsInWorklog(m, rawIdx, toolCallAssistantIdxs))) orderedSeg.insertAdjacentHTML('beforeend', _thinkingCardHtml(thinkingText));
         const isLastTextPart=partIdx===lastTextPartIdx;
-        const partBodyHtml=_getCachedRender(partDisplayText,false);
+        let partBodyHtml=_getCachedRender(partDisplayText,false);
+        if(m._outbound_attachments||m._outbound_attachment_rejections) partBodyHtml=_stampOutboundAttachments(partBodyHtml,m._outbound_attachments,S.session&&S.session.session_id,m._outbound_attachment_rejections||[]);
         // Message-level media snapshots: transparent ordered segments carry the
         // same per-message path→digest map as the main transcript; stamp it so
         // historical previews freeze (&snap=) instead of following overwrites.

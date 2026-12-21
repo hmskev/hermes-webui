@@ -14600,6 +14600,8 @@ _SESSION_MESSAGE_DISPLAY_METADATA_KEYS = (
     # overwritten in place. Display-only metadata: must survive the
     # sidecar/state.db merge exactly like the other keys above.
     "_media_snapshots",
+    "_outbound_attachments",
+    "_outbound_attachment_rejections",
 )
 
 

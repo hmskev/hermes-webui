@@ -5,6 +5,8 @@
 
 const LOCALES = {
   en: {
+    outbound_attachment_bytes: '{0} bytes',
+    outbound_attachment_unavailable: 'Attachment unavailable',
     composer_placeholder_read_only: 'Read-only in WebUI',
     composer_read_only_connection: 'How to connect',
     offline_title: 'Connection lost',
