@@ -30,7 +30,12 @@ fail closed rather than silently weaken this boundary.
 Delivery uses `/api/attachment` with the session id and an opaque registration
 id. Authentication and the existing request-profile/session visibility checks
 apply before serving; an id from another session/profile does not authorize
-access. There is no directory listing or request-selected filesystem path.
+access. The existing server-owned snapshot sidecar also binds the exact export
+metadata to its session/profile; imported or edited chat fields cannot mint or
+reassign grants. Bindings are written atomically, read no-follow with a bounded
+size, and evicted with their native snapshot. Missing bindings fail closed;
+there is no implicit trust/backfill from imported message metadata. There is no
+directory listing or request-selected filesystem path.
 Responses use `nosniff`, sandbox CSP, safe Content-Disposition, and private
 no-store caching. Registration ids are not unauthenticated bearer capabilities.
 

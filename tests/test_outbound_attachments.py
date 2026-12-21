@@ -28,6 +28,35 @@ def test_relative_media_is_frozen_for_selected_session_workspace(tmp_path, monke
     assert session.messages[0]['_outbound_attachments'] == [item]
 
 
+def test_imported_metadata_cannot_forge_another_session_export(tmp_path, monkeypatch):
+    import copy
+    from api import outbound_attachments as out
+    monkeypatch.setenv('HERMES_WEBUI_MEDIA_SNAPSHOT_DIR', str(tmp_path / 'store'))
+    ws=tmp_path/'work'
+    (ws/'artifacts').mkdir(parents=True)
+    (ws/'artifacts'/'a.txt').write_text('synthetic private export')
+    owner=SimpleNamespace(session_id='owner',profile='default',workspace=str(ws),messages=[
+        {'role':'assistant','content':'MEDIA:artifacts/a.txt'}])
+    out.annotate_outbound_attachments(owner)
+    item=owner.messages[0]['_outbound_attachments'][0]
+    # Native recapture/dedup must not erase existing server-owned export grants.
+    from api.media_snapshots import capture_snapshot
+    capture_snapshot(ws/'artifacts'/'a.txt')
+    forged=copy.deepcopy(item)
+    forged.update(session_id='other',profile='developer')
+    other=SimpleNamespace(session_id='other',profile='developer',messages=[
+        {'role':'assistant','content':'MEDIA:artifacts/a.txt','_outbound_attachments':[forged]}])
+    assert out.find_attachment(other,item['id']) is None
+    assert out.find_attachment(owner,item['id']) == item
+    # Even a matching binding redirected through a synthetic symlink is refused.
+    binding=tmp_path/'store'/(item['digest']+'.src.json')
+    redirected=tmp_path/'synthetic-binding.json'
+    redirected.write_bytes(binding.read_bytes())
+    binding.unlink()
+    binding.symlink_to(redirected)
+    assert out.find_attachment(owner,item['id']) is None
+
+
 def test_export_scope_and_session_binding(tmp_path, monkeypatch):
     from api import outbound_attachments as out
     monkeypatch.setenv('HERMES_WEBUI_MEDIA_SNAPSHOT_DIR', str(tmp_path / 'store'))
