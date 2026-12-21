@@ -5,6 +5,8 @@
 
 const LOCALES = {
   en: {
+    outbound_attachment_bytes: '{0} bytes',
+    outbound_attachment_unavailable: 'Attachment unavailable',
     composer_placeholder_read_only: 'Read-only in WebUI',
     composer_read_only_connection: 'How to connect',
     offline_title: 'Connection lost',
@@ -187,6 +189,14 @@ const LOCALES = {
     clarify_heading: 'Clarification needed',
     clarify_hint: 'Pick a choice, or type your own answer below.',
     clarify_other: 'Other',
+    secret_heading: 'Credential needed',
+    secret_save: 'Save securely',
+    secret_skip: 'Skip',
+    secret_saved: 'Credential saved securely.',
+    secret_received_unconfirmed: 'Credential received — confirming it was stored…',
+    secret_store_failed: 'Credential could not be stored.',
+    secret_expired: 'Credential prompt expired.',
+    secret_hint: "Stored only in this profile's credentials. It is never shown to the model or saved in the conversation.",
     clarify_send: 'Send',
     clarify_input_placeholder: 'Type your response…',
     clarify_responding: 'Responding\u2026',

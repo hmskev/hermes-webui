@@ -305,20 +305,92 @@ def _record_source_binding(digest: str, source: Path) -> None:
     try:
         binding_file = _binding_path_for_digest(digest)
         sources: set[str] = set()
+        exports = {}
         try:
             data = json.loads(binding_file.read_text(encoding="utf-8"))
             sources = set(data.get("sources", []))
+            exports = data.get("exports", {})
         except (OSError, ValueError, TypeError):
             sources = set()
         sources.add(str(Path(source).resolve()))
         tmp = binding_file.with_name(binding_file.name + ".tmp")
         tmp.write_text(
-            json.dumps({"digest": digest, "sources": sorted(sources)}, sort_keys=True),
+            json.dumps({"digest": digest, "sources": sorted(sources), "exports": exports}, sort_keys=True),
             encoding="utf-8",
         )
         os.replace(tmp, binding_file)
     except OSError as exc:
         logger.debug("media snapshot source binding failed for %s: %s", source, exc)
+
+
+def _read_snapshot_export_binding(digest: str | None) -> dict | None:
+    """Read server-owned metadata without following symlinks or unbounded I/O."""
+    if not isinstance(digest, str) or not is_valid_digest(digest):
+        return None
+    from api.shares import _open_share_file_nofollow, _share_dir_open_flags, _ShareMediaRefused
+    fd = None
+    try:
+        fd = _open_share_file_nofollow(
+            get_snapshot_dir(), [_binding_path_for_digest(digest).name], _share_dir_open_flags(),
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+        )
+        if fd is None:
+            return None
+        import stat
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 4 * 1024 * 1024:
+            return None
+        with os.fdopen(fd, 'rb') as stream:
+            fd = None
+            data = json.loads(stream.read(4 * 1024 * 1024 + 1))
+        return data if isinstance(data, dict) and data.get('digest') == digest else None
+    except (OSError, ValueError, TypeError, AttributeError, _ShareMediaRefused):
+        return None
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def register_snapshot_export(item: dict) -> bool:
+    """Bind an export in the existing server-owned snapshot sidecar, not chat input."""
+    import tempfile
+    digest = item.get('digest')
+    if not isinstance(digest, str) or not is_valid_digest(digest) or not re.fullmatch(r'[0-9a-f]{32}', item.get('id', '')):
+        return False
+    with _LOCK:
+        data = _read_snapshot_export_binding(digest)
+        if data is None:
+            return False
+        exports = data.setdefault('exports', {})
+        if not isinstance(exports, dict) or item['id'] in exports:
+            return False
+        exports[item['id']] = dict(item)
+        payload = json.dumps(data, sort_keys=True).encode('utf-8')
+        if len(payload) > 4 * 1024 * 1024:
+            return False
+        tmp = None
+        try:
+            fd, name = tempfile.mkstemp(prefix='.export-', dir=get_snapshot_dir())
+            tmp = Path(name)
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, _binding_path_for_digest(digest))
+            tmp = None
+            return True
+        except OSError:
+            return False
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
+
+
+def snapshot_export_matches(item: dict) -> bool:
+    """Imported/edited chat metadata cannot mint or reassign a delivery grant."""
+    data = _read_snapshot_export_binding(item.get('digest'))
+    exports = data.get('exports') if data else None
+    return isinstance(exports, dict) and exports.get(item.get('id')) == item
 
 
 def snapshot_servable_for_path(digest: str, target: Path) -> bool:
@@ -404,7 +476,7 @@ def _enforce_quota_locked(directory: Path) -> None:
             logger.debug("media snapshot eviction failed for %s: %s", path, exc)
 
 
-def capture_snapshot(source: Path, *, max_file_bytes: int | None = None) -> str | None:
+def capture_snapshot(source: Path, *, max_file_bytes: int | None = None, source_fd: int | None = None) -> str | None:
     """Copy ``source`` into the content-addressed store; return its digest.
 
     Returns None (caller falls back to live-file previews) when:
@@ -417,7 +489,7 @@ def capture_snapshot(source: Path, *, max_file_bytes: int | None = None) -> str 
     """
     cap = _max_file_bytes() if max_file_bytes is None else max_file_bytes
     try:
-        st = source.stat()
+        st = os.fstat(source_fd) if source_fd is not None else source.stat()
     except OSError:
         return None
     import stat as stat_mod
@@ -438,11 +510,16 @@ def capture_snapshot(source: Path, *, max_file_bytes: int | None = None) -> str 
         tmp_path: Path | None = None
         try:
             tmp_path = directory / f".tmp.{os.getpid()}.{threading.get_ident()}"
-            with open(source, "rb") as src, open(tmp_path, "wb") as dst:
+            src_file = os.fdopen(os.dup(source_fd), 'rb') if source_fd is not None else open(source, 'rb')
+            copied = 0
+            with src_file as src, open(tmp_path, "wb") as dst:
                 while True:
                     chunk = src.read(1024 * 1024)
                     if not chunk:
                         break
+                    copied += len(chunk)
+                    if cap and copied > cap:
+                        raise OSError('Snapshot exceeds size cap')
                     digest.update(chunk)
                     dst.write(chunk)
                 dst.flush()
@@ -549,6 +626,8 @@ def annotate_media_snapshots(
                 continue
             raw_ref, _suffix = parts
             raw_ref = raw_ref.strip()
+            if raw_ref in (msg.get('_outbound_attachment_rejections') or []):
+                continue
             if not raw_ref:
                 continue
             if resolve_ref is not None:

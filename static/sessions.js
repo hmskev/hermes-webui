@@ -2868,6 +2868,11 @@ async function loadSession(sid){
   if(typeof _applyYoloState==='function') _applyYoloState(sid,false,{reset:true});
   if(typeof stopClarifyPolling==='function') stopClarifyPolling();
   if(typeof hideClarifyCard==='function') hideClarifyCard(forceReload, forceReload?'external-refresh':'dismissed');
+  // The credential card is session-owned and carries no stashable draft (the
+  // typed value must never persist across a switch) — tear it down and stop
+  // its poller unconditionally on every load, same as approval/clarify above.
+  if(typeof stopSecretPolling==='function') stopSecretPolling();
+  if(typeof hideSecretCard==='function') hideSecretCard();
   // #6572: clear stale compression state when switching sessions.
   // The compression UI state is per-session and must not leak across loads.
   // Without this, a compression card from a prior session can appear as a
@@ -3462,6 +3467,7 @@ async function loadSession(sid){
     setBusy(true);setComposerStatus('');
     startApprovalPolling(sid);
     if(typeof startClarifyPolling==='function') startClarifyPolling(sid);
+    if(typeof startSecretPolling==='function') startSecretPolling(sid);
     if(typeof _fetchYoloState==='function') _fetchYoloState(sid,{gen:_loadGeneration});
   }else{
     // Phase 2b: Idle session — load full messages lazily for rendering.
@@ -3576,6 +3582,7 @@ async function loadSession(sid){
       updateQueueBadge(sid);
       startApprovalPolling(sid);
       if(typeof startClarifyPolling==='function') startClarifyPolling(sid);
+      if(typeof startSecretPolling==='function') startSecretPolling(sid);
       if(typeof _fetchYoloState==='function') _fetchYoloState(sid,{gen:_loadGeneration});
     }else{
       S.busy=false;

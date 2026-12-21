@@ -15037,6 +15037,24 @@ except ImportError:
     resolve_clarify = lambda *a, **k: 0
     resolve_clarify_by_id = lambda *a, **k: False
 
+# Protected skill-secret prompts (optional -- graceful fallback if unavailable)
+try:
+    from api.secret_prompt import (
+        get_pending as get_secret_pending,
+        pending_count as get_secret_pending_count,
+        deliver as deliver_secret,
+        cancel as cancel_secret,
+        sse_subscribe as secret_sse_subscribe,
+        sse_unsubscribe as secret_sse_unsubscribe,
+    )
+except ImportError:
+    get_secret_pending = lambda *a, **k: None
+    get_secret_pending_count = lambda *a, **k: 0
+    deliver_secret = lambda *a, **k: {"accepted": False, "reason": "not_found"}
+    cancel_secret = lambda *a, **k: {"accepted": False, "reason": "not_found"}
+    secret_sse_subscribe = None
+    secret_sse_unsubscribe = lambda *a, **k: None
+
 
 def _session_attention_summary(session_id: str) -> dict | None:
     """Return sidebar attention metadata for pending approval/clarify work."""
@@ -15052,6 +15070,14 @@ def _session_attention_summary(session_id: str) -> dict | None:
         return {
             "kind": "approval",
             "count": approval_count,
+            "severity": "critical",
+        }
+
+    secret_count = int(get_secret_pending_count(session_id) or 0)
+    if secret_count > 0:
+        return {
+            "kind": "secret",
+            "count": secret_count,
             "severity": "critical",
         }
 
@@ -19513,6 +19539,9 @@ def handle_get(handler, parsed) -> bool:
     if session_events_session_id is not None:
         return _handle_session_sse_stream_for_session(handler, parsed, session_events_session_id)
 
+    if parsed.path == "/api/attachment":
+        return _handle_outbound_attachment(handler, parsed)
+
     if parsed.path == "/api/media":
         return _handle_media(handler, parsed)
 
@@ -19548,6 +19577,12 @@ def handle_get(handler, parsed) -> bool:
 
     if parsed.path == "/api/clarify/stream":
         return _handle_clarify_sse_stream(handler, parsed)
+
+    if parsed.path == "/api/secret/pending":
+        return _handle_secret_pending(handler, parsed)
+
+    if parsed.path == "/api/secret/stream":
+        return _handle_secret_sse_stream(handler, parsed)
 
     if parsed.path == "/api/session/stream":
         return _handle_session_sse_stream(handler, parsed)
@@ -22680,6 +22715,10 @@ def handle_post(handler, parsed) -> bool:
     # ── Clarify (POST) ──
     if parsed.path == "/api/clarify/respond":
         return _handle_clarify_respond(handler, body)
+
+    # ── Protected credential prompt (POST) ──
+    if parsed.path == "/api/secret/respond":
+        return _handle_secret_respond(handler, body)
 
     # ── Commands (POST) ──
     if parsed.path == "/api/commands/bundles/resolve":
@@ -27584,6 +27623,44 @@ def _normalize_media_request_path(raw_path: str) -> str:
     return raw_path
 
 
+def _handle_outbound_attachment(handler, parsed):
+    """Serve only a settled message's exact, profile-visible registration."""
+    from api.auth import is_auth_enabled, parse_cookie, verify_session
+    from api.outbound_attachments import find_attachment
+    from api.media_snapshots import get_snapshot_dir, snapshot_path_for_digest
+
+    if is_auth_enabled():
+        cookie = parse_cookie(handler)
+        if not cookie or not verify_session(cookie):
+            return bad(handler, 'Authentication required', 401)
+    qs = parse_qs(parsed.query)
+    sid = qs.get('session_id', [''])[0]
+    aid = qs.get('id', [''])[0]
+    if not is_safe_session_id(sid) or not re.fullmatch(r'[0-9a-f]{32}', aid):
+        return bad(handler, 'Attachment not found', 404)
+    if _refuse_cross_profile_before_load(handler, sid, full_load=True):
+        return
+    try:
+        session = get_session(sid)
+    except (KeyError, ValueError):
+        return bad(handler, 'Attachment not found', 404)
+    if not _session_visible_to_active_profile(session.profile, handler):
+        return bad(handler, 'Attachment not found', 404)
+    item = find_attachment(session, aid)
+    blob = snapshot_path_for_digest(item['digest']) if item else None
+    if blob is None:
+        # Never fall back to live paths: deletion/eviction cannot change bytes.
+        return bad(handler, 'Attachment not found', 404)
+    mime = item['mime']
+    preview = qs.get('inline', [''])[0] == '1' and mime in {
+        'image/png', 'image/jpeg', 'image/gif', 'image/webp'}
+    return _serve_file_bytes(
+        handler, blob, mime, 'inline' if preview else 'attachment', 'private, no-store',
+        csp="sandbox; default-src 'none'", anchor_root=get_snapshot_dir().resolve(),
+        download_name=item['name'],
+    )
+
+
 def _handle_media(handler, parsed):
     """Serve a local file by absolute path for inline display in the chat.
 
@@ -28261,6 +28338,167 @@ def _handle_clarify_sse_stream(handler, parsed):
         pass
     finally:
         clarify_sse_unsubscribe(sid, q)
+
+
+def _request_profile_home() -> str:
+    """Resolve the requesting profile's exact home path for secret-owner checks.
+
+    Uses ``get_active_hermes_home()`` (per-request thread-local profile, #798)
+    rather than the request's ``profile`` *name* -- a profile rename/retarget
+    must not silently keep matching a pending entry recorded under the old
+    home, which a name-only comparison could miss.
+    """
+    try:
+        from api.profiles import get_active_hermes_home
+
+        return str(get_active_hermes_home())
+    except Exception:
+        return ""
+
+
+def _handle_secret_pending(handler, parsed):
+    """Return the non-secret view of the pending secret prompt for a session.
+
+    The request's session_id has already passed the profile-visibility gate
+    (``_guard_request_session_visibility``), so a cross-profile peek is refused
+    before this handler runs. This additionally re-checks the exact owning
+    profile home at the point of use (see ``_request_profile_home``), since
+    session visibility alone does not guarantee the same home if a profile
+    was renamed/retargeted. The payload carries only metadata, never a value.
+    """
+    sid = parse_qs(parsed.query).get("session_id", [""])[0]
+    pending = get_secret_pending(sid, _request_profile_home()) if sid else None
+    return j(handler, {"pending": pending})
+
+
+def _handle_secret_sse_stream(handler, parsed):
+    """SSE endpoint for real-time secret-prompt notifications (reconnect/switch).
+
+    Mirrors the clarify SSE stream: pushes the non-secret pending view the moment
+    a prompt opens or clears, so a reconnecting or session-switching browser
+    re-renders (or tears down) the masked card without polling. Only metadata is
+    ever sent — the secret value never travels on this channel.
+    """
+    if secret_sse_subscribe is None:
+        return bad(handler, "secret SSE not available")
+
+    sid = parse_qs(parsed.query).get("session_id", [""])[0]
+    if not sid:
+        return bad(handler, "session_id is required")
+
+    # Subscribe AND snapshot atomically under the secret module's own lock, same
+    # pattern as the clarify/approval SSE handlers, so a prompt opened between
+    # the snapshot and the subscribe can't be missed.
+    from api.secret_prompt import (
+        _lock as _secret_lock,
+        _secret_sse_subscribers as _secret_subs,
+        _pending as _secret_pending_map,
+    )
+    profile_home = _request_profile_home()
+    q = queue.Queue(maxsize=16)
+    initial_pending = None
+    with _secret_lock:
+        _secret_subs.setdefault(sid, []).append(q)
+        entry = _secret_pending_map.get(sid)
+        if entry is not None and entry.profile_home == profile_home:
+            initial_pending = dict(entry.public_data)
+
+    handler.send_response(200)
+    handler.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+    handler.send_header('Cache-Control', 'no-cache')
+    handler.send_header('X-Accel-Buffering', 'no')
+    handler.send_header('Connection', 'close')
+    end_sse_headers(handler)
+    _sse_set_write_deadline(handler)
+
+    from api.streaming import _sse
+
+    _sse(handler, 'initial', {"pending": initial_pending})
+
+    try:
+        while True:
+            try:
+                payload = q.get(timeout=_SSE_HEARTBEAT_INTERVAL_SECONDS)
+            except queue.Empty:
+                _sse_keepalive(handler)
+                continue
+            if payload is None:
+                break
+            # Queue notifications can outlive a profile retarget or prompt
+            # replacement; re-read only this request's authoritative owner.
+            _sse(handler, 'secret', {"pending": get_secret_pending(sid, profile_home)})
+    except _CLIENT_DISCONNECT_ERRORS:
+        pass
+    finally:
+        secret_sse_unsubscribe(sid, q)
+
+
+def _handle_secret_respond(handler, body):
+    """Deliver a browser-supplied credential value to the waiting worker.
+
+    The value arrives ONLY in this request body and is never logged, journaled,
+    echoed back, or forwarded on any SSE channel. Cross-profile access is already
+    refused by ``_guard_request_session_visibility`` (409 session_profile_mismatch)
+    for the body ``session_id``; this handler adds the stale/replay/wrong-stream
+    checks and hands the raw value to the worker, which persists it in the owning
+    profile's context and reports a safe result.
+    """
+    sid = str(body.get("session_id", "") or "")
+    if not sid:
+        return bad(handler, "session_id is required")
+    secret_id = str(body.get("secret_id", "") or "")
+    if not secret_id:
+        return bad(handler, "secret_id is required")
+    stream_id = body.get("stream_id")
+    stream_id = str(stream_id) if stream_id not in (None, "") else None
+    profile_home = _request_profile_home()
+
+    # Explicit decline (the Cancel button): unblock the worker as skipped
+    # without ever carrying a value. Validated for id/stream/profile so a
+    # stale or wrong-owner cancel cannot tear down a newer/foreign prompt.
+    if body.get("cancel") is True or str(body.get("action") or "") == "cancel":
+        result = cancel_secret(sid, secret_id, stream_id=stream_id, profile_home=profile_home)
+        if not (isinstance(result, dict) and result.get("accepted")):
+            return j(handler, {
+                "ok": False, "accepted": False,
+                "reason": (result or {}).get("reason") or "not_found",
+                "error": "Credential prompt expired or not found.",
+                "stale": True,
+            }, status=409)
+        return j(handler, {"ok": True, "accepted": True, "cancelled": True})
+
+    # Read the value last and keep it local; never assign it to any logged name.
+    value = body.get("value")
+    if value is None:
+        value = body.get("secret")
+    if not isinstance(value, str) or not value:
+        return bad(handler, "value is required")
+
+    result = deliver_secret(sid, secret_id, value, stream_id=stream_id, profile_home=profile_home)
+    del value  # drop our reference immediately after handing it to the worker
+
+    if not (isinstance(result, dict) and result.get("accepted")):
+        reason = (result or {}).get("reason") if isinstance(result, dict) else None
+        # Stale / replayed / wrong-stream / already-answered all collapse to a
+        # 409 so the card can surface "the agent may have already proceeded",
+        # matching the clarify contract. The value is already discarded.
+        return j(handler, {
+            "ok": False,
+            "accepted": False,
+            "reason": reason or "not_found",
+            "error": "Credential prompt expired or not found. The agent may have already proceeded.",
+            "stale": True,
+        }, status=409)
+
+    # Safe status only — no value, ever.
+    return j(handler, {
+        "ok": True,
+        "accepted": True,
+        "stored_as": result.get("stored_as"),
+        "stored": result.get("success", result.get("stored")),
+        "message": result.get("message"),
+        "pending_confirmation": result.get("pending_confirmation", False),
+    })
 
 
 def _handle_session_sse_stream(handler, parsed):

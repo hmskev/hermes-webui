@@ -23,6 +23,9 @@ contributor guidance; it does not change runtime behavior or CI gates.
 
 ## Runtime, durability, and state contracts
 
+- [`docs/outbound-attachments.md`](outbound-attachments.md): session-workspace
+  native MEDIA exports, authenticated registered downloads and immutable history.
+
 - [`docs/architecture/model-picker-routing.md`](architecture/model-picker-routing.md):
   current contract for provider-scoped model identity, exact OpenRouter route
   matching, overflow promotion, routed fallback, and selected-row rendering.
