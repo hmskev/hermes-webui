@@ -4452,7 +4452,7 @@ function _outboundAttachmentCard(item,sid){
   const size=esc(typeof t==='function'?t('outbound_attachment_bytes',item.size):String(item.size)+' bytes');
   const downloadLabel=esc(typeof t==='function'?t('media_download'):'Download');
   const preview=/^image\/(png|jpeg|gif|webp)$/.test(item.mime)
-    ? `<a href="${esc(url+'&inline=1')}" target="_blank" rel="noopener"><img class="msg-media-img" src="${esc(url+'&inline=1')}" alt="${name}" loading="lazy"></a>` : '';
+    ? `<img class="msg-media-img" src="${esc(url+'&inline=1')}" alt="${name}" loading="lazy">` : '';
   return `<span class="msg-outbound-attachment">${preview}<a class="msg-media-link" href="${esc(url)}" download="${name}">📎 ${name} · ${mime} · ${size} · ${downloadLabel}</a></span>`;
 }
 function _stampOutboundAttachments(html,items,sid,rejections=[]){
