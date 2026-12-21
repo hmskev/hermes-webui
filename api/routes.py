@@ -19308,6 +19308,9 @@ def handle_get(handler, parsed) -> bool:
     if session_events_session_id is not None:
         return _handle_session_sse_stream_for_session(handler, parsed, session_events_session_id)
 
+    if parsed.path == "/api/attachment":
+        return _handle_outbound_attachment(handler, parsed)
+
     if parsed.path == "/api/media":
         return _handle_media(handler, parsed)
 
@@ -27268,6 +27271,44 @@ def _normalize_media_request_path(raw_path: str) -> str:
     if _is_windows_server() and _WINDOWS_DRIVE_URI_LEAD_RE.match(raw_path):
         return raw_path[1:]
     return raw_path
+
+
+def _handle_outbound_attachment(handler, parsed):
+    """Serve only a settled message's exact, profile-visible registration."""
+    from api.auth import is_auth_enabled, parse_cookie, verify_session
+    from api.outbound_attachments import find_attachment
+    from api.media_snapshots import get_snapshot_dir, snapshot_path_for_digest
+
+    if is_auth_enabled():
+        cookie = parse_cookie(handler)
+        if not cookie or not verify_session(cookie):
+            return bad(handler, 'Authentication required', 401)
+    qs = parse_qs(parsed.query)
+    sid = qs.get('session_id', [''])[0]
+    aid = qs.get('id', [''])[0]
+    if not is_safe_session_id(sid) or not re.fullmatch(r'[0-9a-f]{32}', aid):
+        return bad(handler, 'Attachment not found', 404)
+    if _refuse_cross_profile_before_load(handler, sid, full_load=True):
+        return
+    try:
+        session = get_session(sid)
+    except (KeyError, ValueError):
+        return bad(handler, 'Attachment not found', 404)
+    if not _session_visible_to_active_profile(session.profile, handler):
+        return bad(handler, 'Attachment not found', 404)
+    item = find_attachment(session, aid)
+    blob = snapshot_path_for_digest(item['digest']) if item else None
+    if blob is None:
+        # Never fall back to live paths: deletion/eviction cannot change bytes.
+        return bad(handler, 'Attachment not found', 404)
+    mime = item['mime']
+    preview = qs.get('inline', [''])[0] == '1' and mime in {
+        'image/png', 'image/jpeg', 'image/gif', 'image/webp'}
+    return _serve_file_bytes(
+        handler, blob, mime, 'inline' if preview else 'attachment', 'private, no-store',
+        csp="sandbox; default-src 'none'", anchor_root=get_snapshot_dir().resolve(),
+        download_name=item['name'],
+    )
 
 
 def _handle_media(handler, parsed):

@@ -404,7 +404,7 @@ def _enforce_quota_locked(directory: Path) -> None:
             logger.debug("media snapshot eviction failed for %s: %s", path, exc)
 
 
-def capture_snapshot(source: Path, *, max_file_bytes: int | None = None) -> str | None:
+def capture_snapshot(source: Path, *, max_file_bytes: int | None = None, source_fd: int | None = None) -> str | None:
     """Copy ``source`` into the content-addressed store; return its digest.
 
     Returns None (caller falls back to live-file previews) when:
@@ -417,7 +417,7 @@ def capture_snapshot(source: Path, *, max_file_bytes: int | None = None) -> str 
     """
     cap = _max_file_bytes() if max_file_bytes is None else max_file_bytes
     try:
-        st = source.stat()
+        st = os.fstat(source_fd) if source_fd is not None else source.stat()
     except OSError:
         return None
     import stat as stat_mod
@@ -438,11 +438,16 @@ def capture_snapshot(source: Path, *, max_file_bytes: int | None = None) -> str 
         tmp_path: Path | None = None
         try:
             tmp_path = directory / f".tmp.{os.getpid()}.{threading.get_ident()}"
-            with open(source, "rb") as src, open(tmp_path, "wb") as dst:
+            src_file = os.fdopen(os.dup(source_fd), 'rb') if source_fd is not None else open(source, 'rb')
+            copied = 0
+            with src_file as src, open(tmp_path, "wb") as dst:
                 while True:
                     chunk = src.read(1024 * 1024)
                     if not chunk:
                         break
+                    copied += len(chunk)
+                    if cap and copied > cap:
+                        raise OSError('Snapshot exceeds size cap')
                     digest.update(chunk)
                     dst.write(chunk)
                 dst.flush()
@@ -549,6 +554,8 @@ def annotate_media_snapshots(
                 continue
             raw_ref, _suffix = parts
             raw_ref = raw_ref.strip()
+            if raw_ref in (msg.get('_outbound_attachment_rejections') or []):
+                continue
             if not raw_ref:
                 continue
             if resolve_ref is not None:
